@@ -338,6 +338,9 @@ class WebAppActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 binding.progressBar.visibility = View.VISIBLE
                 updateNavButtons()
+                if (favicon != null && FaviconManager.saveIconIfBetter(this@WebAppActivity, app.id, favicon)) {
+                    setupTaskIdentity()
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -374,6 +377,12 @@ class WebAppActivity : AppCompatActivity() {
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                if (icon != null && FaviconManager.saveIconIfBetter(this@WebAppActivity, app.id, icon)) {
+                    setupTaskIdentity()
+                }
+            }
+
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 binding.progressBar.progress = newProgress
                 if (newProgress >= 100) {

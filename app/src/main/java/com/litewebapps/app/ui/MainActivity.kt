@@ -59,6 +59,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshCatalog()
+        adapter.notifyDataSetChanged()
     }
 
     private fun applyInsets() {
@@ -213,9 +214,10 @@ class MainActivity : AppCompatActivity() {
             add(0, MENU_EDIT, 1, "Customize / Edit")
             add(0, MENU_FAVORITE, 2, if (item.isFavorite) "Remove Favorite" else "Add to Favorites")
             add(0, MENU_PIN, 3, "Pin to Home Screen")
-            add(0, MENU_DUPLICATE, 4, "Duplicate (New Sandbox)")
-            add(0, MENU_CLEAR_DATA, 5, "Clear Enclosed Data")
-            add(0, MENU_DELETE, 6, "Delete")
+            add(0, MENU_REFRESH_ICON, 4, "Refresh Favicon")
+            add(0, MENU_DUPLICATE, 5, "Duplicate (New Sandbox)")
+            add(0, MENU_CLEAR_DATA, 6, "Clear Enclosed Data")
+            add(0, MENU_DELETE, 7, "Delete")
         }
         popup.setOnMenuItemClickListener { menuItem ->
             when (menuItem.itemId) {
@@ -230,6 +232,13 @@ class MainActivity : AppCompatActivity() {
                     refreshCatalog()
                 }
                 MENU_PIN -> ShortcutHelper.pinShortcut(this, item)
+                MENU_REFRESH_ICON -> {
+                    FaviconManager.refreshIconAsync(this, item) { bmp ->
+                        adapter.notifyDataSetChanged()
+                        val msg = if (bmp != null) "Favicon updated" else "Could not fetch favicon"
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
                 MENU_DUPLICATE -> {
                     val newId = UUID.randomUUID().toString()
                     val clone = item.copy(
@@ -312,5 +321,6 @@ class MainActivity : AppCompatActivity() {
         private const val MENU_DUPLICATE = 5
         private const val MENU_CLEAR_DATA = 6
         private const val MENU_DELETE = 7
+        private const val MENU_REFRESH_ICON = 8
     }
 }
