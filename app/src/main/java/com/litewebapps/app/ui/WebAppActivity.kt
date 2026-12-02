@@ -1,0 +1,828 @@
+package com.litewebapps.app.ui
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.ActivityManager
+import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.net.Uri
+import android.net.http.SslError
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Message
+import android.util.Base64
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.HttpAuthHandler
+import android.webkit.PermissionRequest
+import android.webkit.SslErrorHandler
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.updatePadding
+import androidx.webkit.Profile
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.litewebapps.app.R
+import com.litewebapps.app.data.AppPreferences
+import com.litewebapps.app.data.ExternalLinkMode
+import com.litewebapps.app.data.WebAppItem
+import com.litewebapps.app.data.WebAppRepository
+import com.litewebapps.app.databinding.ActivityWebAppBinding
+import com.litewebapps.app.util.AdBlockFilter
+import com.litewebapps.app.util.FaviconManager
+import com.litewebapps.app.util.ShortcutHelper
+import com.litewebapps.app.util.WebIsolationHelper
+import java.net.URI
+
+/**
+ * Enclosed WebView container launching a single web app inside its own sandboxed profile & task.
+ */
+class WebAppActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityWebAppBinding
+    private lateinit var repository: WebAppRepository
+    private lateinit var prefs: AppPreferences
+    private lateinit var app: WebAppItem
+    private lateinit var webView: WebView
+
+    private var boundProfile: Profile? = null
+    private var defaultUserAgent: String = ""
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingGeoOrigin: String? = null
+    private var pendingGeoCallback: GeolocationPermissions.Callback? = null
+    private var pendingDownload: PendingDownload? = null
+
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private val popupDialogs = mutableListOf<android.app.Dialog>()
+
+    private data class PendingDownload(
+        val url: String,
+        val userAgent: String,
+        val contentDisposition: String,
+        val mimeType: String
+    )
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = filePathCallback ?: return@registerForActivityResult
+        filePathCallback = null
+        val data = result.data
+        val parsed = WebChromeClient.FileChooserParams.parseResult(result.resultCode, data)
+        if (parsed != null) {
+            callback.onReceiveValue(parsed)
+            return@registerForActivityResult
+        }
+        val clip = data?.clipData
+        if (result.resultCode == RESULT_OK && clip != null && clip.itemCount > 0) {
+            val uris = Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+            callback.onReceiveValue(uris)
+        } else {
+            callback.onReceiveValue(null)
+        }
+    }
+
+    private val runtimePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        pendingWebPermissionRequest?.let { req ->
+            pendingWebPermissionRequest = null
+            val grantedResources = mutableListOf<String>()
+            for (res in req.resources) {
+                when (res) {
+                    PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                        if (grants[Manifest.permission.CAMERA] == true || hasPerm(Manifest.permission.CAMERA)) {
+                            grantedResources.add(res)
+                        }
+                    PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                        if (grants[Manifest.permission.RECORD_AUDIO] == true || hasPerm(Manifest.permission.RECORD_AUDIO)) {
+                            grantedResources.add(res)
+                        }
+                    else -> grantedResources.add(res)
+                }
+            }
+            if (grantedResources.isNotEmpty()) {
+                req.grant(grantedResources.toTypedArray())
+            } else {
+                req.deny()
+            }
+        }
+
+        pendingGeoCallback?.let { geoCb ->
+            val origin = pendingGeoOrigin
+            pendingGeoCallback = null
+            pendingGeoOrigin = null
+            val ok = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+            if (origin != null) {
+                geoCb.invoke(origin, ok, false)
+            }
+        }
+
+        pendingDownload?.let { dl ->
+            pendingDownload = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+                grants[Manifest.permission.WRITE_EXTERNAL_STORAGE] == true
+            ) {
+                enqueueDownload(dl)
+            } else {
+                Toast.makeText(this, "Storage permission denied", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        binding = ActivityWebAppBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        repository = WebAppRepository(this)
+        prefs = AppPreferences(this)
+
+        val resolvedApp = resolveWebAppFromIntent(intent)
+        if (resolvedApp == null) {
+            Toast.makeText(this, "Web app not found", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+        app = resolvedApp
+
+        setupTaskIdentity()
+        setupInsets()
+        setupWebView()
+        setupNavigationControls()
+        setupBackHandling()
+        applyUiVisibility()
+
+        webView.loadUrl(app.normalizedUrl())
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val target = resolveWebAppFromIntent(intent) ?: return
+        if (target.id != app.id) {
+            app = target
+            setupTaskIdentity()
+            applyUiVisibility()
+            webView.loadUrl(app.normalizedUrl())
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) webView.onResume()
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) webView.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        popupDialogs.toList().forEach { runCatching { it.dismiss() } }
+        popupDialogs.clear()
+        if (::webView.isInitialized) {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
+        }
+        super.onDestroy()
+    }
+
+    private fun resolveWebAppFromIntent(intent: Intent?): WebAppItem? {
+        val byExtra = intent?.getStringExtra(ShortcutHelper.EXTRA_APP_ID)
+        val byData = intent?.data?.lastPathSegment
+        val id = byExtra ?: byData ?: return null
+        return repository.getById(id)
+    }
+
+    private fun setupTaskIdentity() {
+        title = app.name
+        val iconBmp = FaviconManager.getCachedIcon(this, app.id)
+            ?: FaviconManager.createMonogramIcon(app.name, app.accentColor)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setTaskDescription(
+                ActivityManager.TaskDescription.Builder()
+                    .setLabel(app.name)
+                    .setPrimaryColor(app.accentColor)
+                    .build()
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            setTaskDescription(ActivityManager.TaskDescription(app.name, iconBmp, app.accentColor))
+        }
+    }
+
+    private fun setupInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(binding.webRoot) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+            if (app.immersiveMode) {
+                binding.mainContent.updatePadding(top = 0, bottom = 0)
+            } else {
+                binding.mainContent.updatePadding(top = bars.top, bottom = bars.bottom)
+            }
+            insets
+        }
+    }
+
+    private fun setupWebView() {
+        webView = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        binding.webContainer.addView(webView)
+
+        // Bind enclosed Chromium profile BEFORE any settings/navigation
+        boundProfile = WebIsolationHelper.bindProfile(webView, app)
+        defaultUserAgent = webView.settings.userAgentString
+
+        configureWebViewSettings()
+        configureWebClients()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebViewSettings() {
+        val cookieManager = boundProfile?.cookieManager ?: CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, app.allowThirdPartyCookies)
+
+        webView.settings.apply {
+            javaScriptEnabled = app.javaScriptEnabled
+            domStorageEnabled = app.domStorageEnabled
+            databaseEnabled = true
+            allowFileAccess = true
+            allowContentAccess = true
+            javaScriptCanOpenWindowsAutomatically = app.allowPopups
+            setSupportMultipleWindows(app.allowPopups)
+            mediaPlaybackRequiresUserGesture = false
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            textZoom = app.textZoom
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+
+            userAgentString = when {
+                app.customUserAgent.isNotBlank() -> app.customUserAgent
+                app.desktopMode -> DESKTOP_USER_AGENT
+                else -> defaultUserAgent
+            }
+        }
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, app.forceDarkWeb)
+        }
+
+        binding.swipeRefresh.isEnabled = app.pullToRefresh
+        binding.swipeRefresh.setOnRefreshListener { webView.reload() }
+        binding.swipeRefresh.setOnChildScrollUpCallback { _, _ -> webView.scrollY > 0 }
+    }
+
+    private fun configureWebClients() {
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val uri = request?.url ?: return null
+                if (prefs.globalAdBlock && app.adBlockEnabled &&
+                    AdBlockFilter.shouldBlock(uri, prefs.customBlockedHosts)
+                ) {
+                    return AdBlockFilter.emptyResponse()
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val uri = request?.url ?: return false
+                return handleUrlNavigation(uri)
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                binding.progressBar.visibility = View.VISIBLE
+                updateNavButtons()
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                binding.progressBar.visibility = View.GONE
+                binding.swipeRefresh.isRefreshing = false
+                updateNavButtons()
+                injectCustomCode()
+            }
+
+            override fun onReceivedHttpAuthRequest(
+                view: WebView?,
+                handler: HttpAuthHandler?,
+                host: String?,
+                realm: String?
+            ) {
+                if (handler == null) return
+                showHttpAuthDialog(host.orEmpty(), handler)
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?
+            ) {
+                if (handler == null) return
+                MaterialAlertDialogBuilder(this@WebAppActivity)
+                    .setTitle("SSL Certificate Warning")
+                    .setMessage("The certificate for ${error?.url ?: "this site"} is not trusted. Proceed anyway?")
+                    .setNegativeButton(R.string.cancel) { _, _ -> handler.cancel() }
+                    .setPositiveButton("Proceed") { _, _ -> handler.proceed() }
+                    .setOnCancelListener { handler.cancel() }
+                    .show()
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                binding.progressBar.progress = newProgress
+                if (newProgress >= 100) {
+                    binding.progressBar.visibility = View.GONE
+                    binding.swipeRefresh.isRefreshing = false
+                }
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                if (!app.allowCameraMic) {
+                    request.deny()
+                    return
+                }
+                val needed = mutableListOf<String>()
+                val directGrant = mutableListOf<String>()
+                for (res in request.resources) {
+                    when (res) {
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                            if (hasPerm(Manifest.permission.CAMERA)) {
+                                directGrant.add(res)
+                            } else {
+                                needed.add(Manifest.permission.CAMERA)
+                            }
+                        }
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {
+                            if (hasPerm(Manifest.permission.RECORD_AUDIO)) {
+                                directGrant.add(res)
+                            } else {
+                                needed.add(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
+                        else -> directGrant.add(res)
+                    }
+                }
+                if (needed.isEmpty()) {
+                    request.grant(request.resources)
+                } else {
+                    pendingWebPermissionRequest = request
+                    runtimePermissionLauncher.launch(needed.toTypedArray())
+                }
+            }
+
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String?,
+                callback: GeolocationPermissions.Callback?
+            ) {
+                if (origin == null || callback == null) return
+                if (!app.allowLocation) {
+                    callback.invoke(origin, false, false)
+                    return
+                }
+                if (hasPerm(Manifest.permission.ACCESS_FINE_LOCATION) ||
+                    hasPerm(Manifest.permission.ACCESS_COARSE_LOCATION)
+                ) {
+                    callback.invoke(origin, true, false)
+                } else {
+                    pendingGeoOrigin = origin
+                    pendingGeoCallback = callback
+                    runtimePermissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                        )
+                    )
+                }
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                if (!app.allowDownloads) {
+                    filePathCallback?.onReceiveValue(null)
+                    return false
+                }
+                this@WebAppActivity.filePathCallback?.onReceiveValue(null)
+                this@WebAppActivity.filePathCallback = filePathCallback
+                return try {
+                    val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+                    fileChooserLauncher.launch(intent)
+                    true
+                } catch (_: Exception) {
+                    this@WebAppActivity.filePathCallback = null
+                    false
+                }
+            }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                if (!app.allowPopups || resultMsg == null) return false
+                openPopupWindow(resultMsg)
+                return true
+            }
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) return
+                if (customView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customView = view
+                customViewCallback = callback
+                binding.fullscreenContainer.addView(view)
+                binding.fullscreenContainer.visibility = View.VISIBLE
+                setSystemBarsVisible(false)
+            }
+
+            override fun onHideCustomView() {
+                val view = customView ?: return
+                binding.fullscreenContainer.removeView(view)
+                binding.fullscreenContainer.visibility = View.GONE
+                customView = null
+                customViewCallback?.onCustomViewHidden()
+                customViewCallback = null
+                setSystemBarsVisible(!app.immersiveMode)
+            }
+        }
+
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            if (!app.allowDownloads) {
+                Toast.makeText(this, "Downloads disabled for this app", Toast.LENGTH_SHORT).show()
+                return@setDownloadListener
+            }
+            val dl = PendingDownload(url, userAgent, contentDisposition, mimeType)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                !hasPerm(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            ) {
+                pendingDownload = dl
+                runtimePermissionLauncher.launch(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE))
+            } else {
+                enqueueDownload(dl)
+            }
+        }
+    }
+
+    private fun handleUrlNavigation(uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data") {
+            return launchExternalIntent(uri)
+        }
+
+        val targetHost = uri.host?.lowercase()?.removePrefix("www.") ?: return false
+        val homeHost = try {
+            URI(app.normalizedUrl()).host?.lowercase()?.removePrefix("www.")
+        } catch (_: Exception) {
+            null
+        }
+        val isSameDomain = homeHost == null || targetHost == homeHost || targetHost.endsWith(".$homeHost")
+        if (isSameDomain || app.externalLinkMode == ExternalLinkMode.IN_APP) {
+            return false
+        }
+
+        return when (app.externalLinkMode) {
+            ExternalLinkMode.EXTERNAL_OUTSIDE_HOST -> {
+                launchExternalIntent(uri)
+                true
+            }
+            ExternalLinkMode.ASK_OUTSIDE_HOST -> {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("Open External Link?")
+                    .setMessage(uri.toString())
+                    .setNegativeButton("Stay in App") { _, _ -> webView.loadUrl(uri.toString()) }
+                    .setPositiveButton("Open Browser") { _, _ -> launchExternalIntent(uri) }
+                    .show()
+                true
+            }
+            ExternalLinkMode.IN_APP -> false
+        }
+    }
+
+    private fun launchExternalIntent(uri: Uri): Boolean {
+        return try {
+            val intent = if (uri.scheme.equals("intent", ignoreCase = true)) {
+                Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+            } else {
+                Intent(Intent.ACTION_VIEW, uri)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            Toast.makeText(this, "No app available to open link", Toast.LENGTH_SHORT).show()
+            true
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun openPopupWindow(resultMsg: Message) {
+        val popupWebView = WebView(this)
+        WebIsolationHelper.bindProfile(popupWebView, app)
+        popupWebView.settings.apply {
+            javaScriptEnabled = app.javaScriptEnabled
+            domStorageEnabled = app.domStorageEnabled
+            javaScriptCanOpenWindowsAutomatically = true
+            userAgentString = webView.settings.userAgentString
+        }
+        val cookieManager = boundProfile?.cookieManager ?: CookieManager.getInstance()
+        cookieManager.setAcceptThirdPartyCookies(popupWebView, app.allowThirdPartyCookies)
+
+        val dialog = android.app.Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar)
+        dialog.setContentView(popupWebView)
+        popupDialogs.add(dialog)
+        dialog.setOnDismissListener {
+            popupDialogs.remove(dialog)
+            popupWebView.destroy()
+        }
+
+        popupWebView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val uri = request?.url ?: return false
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                if (scheme != "http" && scheme != "https") {
+                    launchExternalIntent(uri)
+                    return true
+                }
+                return false
+            }
+        }
+        popupWebView.webChromeClient = object : WebChromeClient() {
+            override fun onCloseWindow(window: WebView?) {
+                dialog.dismiss()
+            }
+        }
+
+        val transport = resultMsg.obj as? WebView.WebViewTransport ?: return
+        transport.webView = popupWebView
+        resultMsg.sendToTarget()
+        dialog.show()
+    }
+
+    private fun injectCustomCode() {
+        if (!app.javaScriptEnabled) return
+        if (app.customCss.isNotBlank()) {
+            val b64 = Base64.encodeToString(app.customCss.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            val jsCss = """
+                (function() {
+                    var style = document.getElementById('litewebapps-custom-css');
+                    if (!style) {
+                        style = document.createElement('style');
+                        style.id = 'litewebapps-custom-css';
+                        (document.head || document.documentElement).appendChild(style);
+                    }
+                    style.textContent = atob('$b64');
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(jsCss, null)
+        }
+        if (app.customJs.isNotBlank()) {
+            webView.evaluateJavascript(app.customJs, null)
+        }
+    }
+
+    private fun enqueueDownload(dl: PendingDownload) {
+        try {
+            val uri = Uri.parse(dl.url)
+            val fileName = URLUtil.guessFileName(dl.url, dl.contentDisposition, dl.mimeType)
+            val request = DownloadManager.Request(uri).apply {
+                setTitle(fileName)
+                setDescription(app.name)
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                addRequestHeader("User-Agent", dl.userAgent)
+                val cookieManager = boundProfile?.cookieManager ?: CookieManager.getInstance()
+                cookieManager.getCookie(dl.url)?.let { addRequestHeader("Cookie", it) }
+            }
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            Toast.makeText(this, "Downloading $fileName", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Download failed: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showHttpAuthDialog(host: String, handler: HttpAuthHandler) {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (20 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val etUser = EditText(this).apply { hint = "Username" }
+        val etPass = EditText(this).apply {
+            hint = "Password"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        layout.addView(etUser)
+        layout.addView(etPass)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Authentication Required ($host)")
+            .setView(layout)
+            .setNegativeButton(R.string.cancel) { _, _ -> handler.cancel() }
+            .setPositiveButton("Sign In") { _, _ ->
+                handler.proceed(etUser.text.toString(), etPass.text.toString())
+            }
+            .setOnCancelListener { handler.cancel() }
+            .show()
+    }
+
+    private fun setupNavigationControls() {
+        binding.btnBack.setOnClickListener {
+            if (webView.canGoBack()) webView.goBack() else finish()
+        }
+        binding.btnForward.setOnClickListener {
+            if (webView.canGoForward()) webView.goForward()
+        }
+        binding.btnReload.setOnClickListener { webView.reload() }
+        binding.btnShare.setOnClickListener { shareCurrentUrl() }
+        binding.btnControls.setOnClickListener { showQuickControlsDialog() }
+        binding.fabImmersiveControls.setOnClickListener { showQuickControlsDialog() }
+    }
+
+    private fun updateNavButtons() {
+        binding.btnBack.isEnabled = true
+        binding.btnForward.isEnabled = webView.canGoForward()
+        binding.btnForward.alpha = if (webView.canGoForward()) 1f else 0.38f
+    }
+
+    private fun applyUiVisibility() {
+        val immersive = app.immersiveMode
+        setSystemBarsVisible(!immersive)
+        binding.bottomNavCard.visibility = if (app.showToolbar && !immersive) View.VISIBLE else View.GONE
+        binding.fabImmersiveControls.visibility = if (immersive || !app.showToolbar) View.VISIBLE else View.GONE
+        ViewCompat.requestApplyInsets(binding.webRoot)
+    }
+
+    private fun setSystemBarsVisible(visible: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, binding.webRoot)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (visible) {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private fun shareCurrentUrl() {
+        val currentUrl = webView.url ?: app.normalizedUrl()
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, webView.title ?: app.name)
+            putExtra(Intent.EXTRA_TEXT, currentUrl)
+        }
+        startActivity(Intent.createChooser(shareIntent, "Share Link"))
+    }
+
+    private fun showQuickControlsDialog() {
+        val currentUrl = webView.url ?: app.normalizedUrl()
+        val envBadge = if (app.isolateEnvironment && boundProfile != null) {
+            "Isolated Sandbox (${app.profileName.take(12)})"
+        } else if (app.isolateEnvironment) {
+            "Isolated (Fallback WebView)"
+        } else {
+            "Shared Default Session"
+        }
+
+        val options = arrayOf(
+            "Reload Page",
+            "Go Home (${app.hostName()})",
+            if (app.desktopMode) "Switch to Mobile Mode" else "Switch to Desktop Mode",
+            if (app.adBlockEnabled) "Disable Ad Blocker" else "Enable Ad Blocker",
+            "Copy Current URL",
+            "Open in External Browser",
+            "Pin Shortcut to Home Screen",
+            "Customize App Settings",
+            "Clear Enclosed App Data",
+            "Back to Catalog",
+            "Close Window"
+        )
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("${app.name}\n$envBadge")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> webView.reload()
+                    1 -> webView.loadUrl(app.normalizedUrl())
+                    2 -> {
+                        app = app.copy(desktopMode = !app.desktopMode)
+                        repository.save(app)
+                        configureWebViewSettings()
+                        webView.reload()
+                    }
+                    3 -> {
+                        app = app.copy(adBlockEnabled = !app.adBlockEnabled)
+                        repository.save(app)
+                        webView.reload()
+                    }
+                    4 -> {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("URL", currentUrl))
+                        Toast.makeText(this, "Copied URL", Toast.LENGTH_SHORT).show()
+                    }
+                    5 -> launchExternalIntent(Uri.parse(currentUrl))
+                    6 -> ShortcutHelper.pinShortcut(this, app)
+                    7 -> AddEditWebAppSheet.show(this, app) { updated ->
+                        app = updated
+                        repository.save(updated)
+                        setupTaskIdentity()
+                        configureWebViewSettings()
+                        applyUiVisibility()
+                        webView.reload()
+                    }
+                    8 -> {
+                        WebIsolationHelper.clearAppEnvironment(app, webView)
+                        webView.loadUrl(app.normalizedUrl())
+                        Toast.makeText(this, R.string.data_cleared, Toast.LENGTH_SHORT).show()
+                    }
+                    9 -> {
+                        startActivity(
+                            Intent(this, MainActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                            }
+                        )
+                    }
+                    10 -> finishAndRemoveTask()
+                }
+            }
+            .show()
+    }
+
+    private fun setupBackHandling() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (customView != null) {
+                    webView.webChromeClient?.onHideCustomView()
+                    return
+                }
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                    return
+                }
+                finish()
+            }
+        })
+    }
+
+    private fun hasPerm(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    companion object {
+        private const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
+}

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LiteWebApps</string>
+    <string name="search_hint">Search web apps or URLs…</string>
+    <string name="add_app">Add App</string>
+    <string name="edit_app">Edit Web App</string>
+    <string name="new_app">New Web App</string>
+    <string name="empty_title">Your Web App Catalog is Empty</string>
+    <string name="empty_subtitle">Add any website to launch it as an enclosed, isolated app with Material 3 controls.</string>
+    <string name="add_sample_apps">Add Starter Apps</string>
+    <string name="settings">Settings</string>
+    <string name="chip_all">All</string>
+    <string name="chip_favorites">Favorites</string>
+    <string name="shortcut_not_supported">Home screen pinning is not supported by your launcher.</string>
+    <string name="isolated_env_label">Enclosed Environment</string>
+    <string name="shared_env_label">Shared Environment</string>
+    <string name="data_cleared">Isolated environment data cleared</string>
+    <string name="save">Save</string>
+    <string name="cancel">Cancel</string>
+    <string name="delete">Delete</string>
+    <string name="back">Back</string>
+    <string name="forward">Forward</string>
+    <string name="reload">Reload</string>
+    <string name="share">Share</string>
+    <string name="controls">Controls</string>
+    <string name="multi_profile_supported">Multi-Profile Isolation: Active (Chromium sandbox per app)</string>
+    <string name="multi_profile_unsupported">Multi-Profile Isolation: Fallback mode (update Android System WebView for per-app profiles)</string>
+</resources>
