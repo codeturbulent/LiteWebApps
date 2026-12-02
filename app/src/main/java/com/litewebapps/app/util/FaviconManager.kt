@@ -1,5 +1,6 @@
 package com.litewebapps.app.util
 
+import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -9,7 +10,13 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.util.LruCache
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import com.litewebapps.app.data.IconMode
 import com.litewebapps.app.data.WebAppItem
 import java.io.File
 import java.io.FileOutputStream
@@ -19,7 +26,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 /**
- * Lightweight multi-strategy favicon fetcher & disk/memory cache without external libraries.
+ * Lightweight icon manager supporting website favicons, monogram badges, and custom SVG uploads.
  */
 object FaviconManager {
     private const val BROWSER_UA =
@@ -37,18 +44,63 @@ object FaviconManager {
     private val executor = Executors.newFixedThreadPool(2)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private fun iconFile(context: Context, appId: String): File {
+    private fun iconFile(context: Context, key: String): File {
         val dir = File(context.filesDir, "favicons")
         if (!dir.exists()) dir.mkdirs()
-        return File(dir, "$appId.png")
+        return File(dir, "$key.png")
     }
 
-    fun getCachedIcon(context: Context, appId: String): Bitmap? {
-        memoryCache.get(appId)?.let { return it }
-        val file = iconFile(context, appId)
+    fun getCachedIcon(context: Context, appId: String): Bitmap? =
+        getCachedByKey(context, appId)
+
+    fun getCachedCustomSvgIcon(context: Context, appId: String): Bitmap? =
+        getCachedByKey(context, "svg_$appId")
+
+    private fun getCachedByKey(context: Context, key: String): Bitmap? {
+        memoryCache.get(key)?.let { return it }
+        val file = iconFile(context, key)
         if (!file.exists()) return null
         return BitmapFactory.decodeFile(file.absolutePath)?.also {
-            memoryCache.put(appId, it)
+            memoryCache.put(key, it)
+        }
+    }
+
+    /**
+     * Returns the best immediately available icon for the app respecting its chosen IconMode.
+     */
+    fun getDisplayIconOrFallback(context: Context, app: WebAppItem): Bitmap {
+        val label = app.customIconText.ifBlank { app.name }
+        val monogram by lazy { createMonogramIcon(label, app.accentColor) }
+        return when (app.iconMode) {
+            IconMode.MONOGRAM -> monogram
+            IconMode.CUSTOM_SVG -> getCachedCustomSvgIcon(context, app.id) ?: monogram
+            IconMode.FAVICON -> getCachedIcon(context, app.id) ?: monogram
+        }
+    }
+
+    /**
+     * Loads or renders the configured icon asynchronously for catalog/launcher display.
+     */
+    fun loadDisplayIconAsync(context: Context, app: WebAppItem, onResult: (Bitmap?) -> Unit) {
+        when (app.iconMode) {
+            IconMode.MONOGRAM -> {
+                val label = app.customIconText.ifBlank { app.name }
+                onResult(createMonogramIcon(label, app.accentColor))
+            }
+            IconMode.CUSTOM_SVG -> {
+                val cached = getCachedCustomSvgIcon(context, app.id)
+                if (cached != null) {
+                    onResult(cached)
+                    return
+                }
+                val activity = context as? Activity
+                if (activity != null && app.customSvg.isNotBlank()) {
+                    renderSvgToCacheAsync(activity, app.id, app.customSvg, onResult)
+                } else {
+                    onResult(null)
+                }
+            }
+            IconMode.FAVICON -> loadIconAsync(context, app, onResult)
         }
     }
 
@@ -78,6 +130,95 @@ object FaviconManager {
     }
 
     /**
+     * Renders an uploaded SVG string offscreen via Chromium WebView (0 extra APK deps) and caches as PNG.
+     */
+    fun renderSvgToCacheAsync(
+        activity: Activity,
+        appId: String,
+        svgContent: String,
+        onResult: (Bitmap?) -> Unit
+    ) {
+        val rootView = activity.findViewById<ViewGroup>(android.R.id.content)
+        if (rootView == null || activity.isFinishing || activity.isDestroyed) {
+            onResult(null)
+            return
+        }
+        val sizePx = 192
+        val b64 = Base64.encodeToString(svgContent.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+            <meta name="viewport" content="width=device-width,initial-scale=1.0">
+            <style>
+            html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;display:flex;align-items:center;justify-content:center;overflow:hidden;}
+            img{width:86%;height:86%;object-fit:contain;display:block;}
+            </style>
+            </head>
+            <body><img src="data:image/svg+xml;base64,$b64" /></body>
+            </html>
+        """.trimIndent()
+
+        mainHandler.post {
+            if (activity.isFinishing || activity.isDestroyed) {
+                onResult(null)
+                return@post
+            }
+            val webView = WebView(activity).apply {
+                alpha = 0f
+                setBackgroundColor(Color.TRANSPARENT)
+                settings.javaScriptEnabled = false
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                layoutParams = ViewGroup.LayoutParams(sizePx, sizePx)
+            }
+            rootView.addView(webView)
+            webView.measure(
+                View.MeasureSpec.makeMeasureSpec(sizePx, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(sizePx, View.MeasureSpec.EXACTLY)
+            )
+            webView.layout(0, 0, sizePx, sizePx)
+
+            var completed = false
+            fun finishRender() {
+                if (completed) return
+                completed = true
+                val bmp = try {
+                    Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888).also {
+                        val canvas = Canvas(it)
+                        webView.draw(canvas)
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                rootView.removeView(webView)
+                webView.destroy()
+
+                if (bmp != null) {
+                    val key = "svg_$appId"
+                    val appContext = activity.applicationContext
+                    memoryCache.put(key, bmp)
+                    executor.execute { saveBitmap(iconFile(appContext, key), bmp) }
+                }
+                onResult(bmp)
+            }
+
+            webView.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    webView.postVisualStateCallback(1L, object : WebView.VisualStateCallback() {
+                        override fun onComplete(requestId: Long) {
+                            mainHandler.postDelayed({ finishRender() }, 40)
+                        }
+                    })
+                }
+            }
+            // Safety timeout if visual callback does not fire
+            mainHandler.postDelayed({ finishRender() }, 2000)
+            webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+        }
+    }
+
+    /**
      * Stores an icon received directly from WebView if no cached icon exists or if this one is higher-res.
      */
     fun saveIconIfBetter(context: Context, appId: String, icon: Bitmap): Boolean {
@@ -96,24 +237,31 @@ object FaviconManager {
     fun deleteIcon(context: Context, appId: String) {
         memoryCache.remove(appId)
         iconFile(context, appId).delete()
+        memoryCache.remove("svg_$appId")
+        iconFile(context, "svg_$appId").delete()
     }
 
-    fun createMonogramIcon(name: String, accentColor: Int, sizePx: Int = 192): Bitmap {
+    fun createMonogramIcon(nameOrLetters: String, accentColor: Int, sizePx: Int = 192): Bitmap {
         val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColor }
         val radius = sizePx * 0.24f
         canvas.drawRoundRect(RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat()), radius, radius, bgPaint)
 
-        val letter = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "W"
+        val cleaned = nameOrLetters.trim()
+        val label = when {
+            cleaned.isEmpty() -> "W"
+            cleaned.length <= 2 -> cleaned.uppercase()
+            else -> cleaned.first().uppercaseChar().toString()
+        }
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = sizePx * 0.46f
+            textSize = if (label.length == 2) sizePx * 0.36f else sizePx * 0.46f
             textAlign = Paint.Align.CENTER
             isFakeBoldText = true
         }
         val yPos = (canvas.height / 2f) - ((textPaint.descent() + textPaint.ascent()) / 2f)
-        canvas.drawText(letter, canvas.width / 2f, yPos, textPaint)
+        canvas.drawText(label, canvas.width / 2f, yPos, textPaint)
         return bitmap
     }
 
@@ -125,7 +273,6 @@ object FaviconManager {
         }
         val host = initialUri.host ?: return null
 
-        // 1. Parse <link rel="icon|apple-touch-icon"> from page <head>
         val candidates = linkedSetOf<String>()
         val (finalUrl, htmlHead) = fetchHtmlHead(pageUrl)
         val baseUri = try {
@@ -137,7 +284,6 @@ object FaviconManager {
             candidates.addAll(extractIconLinks(baseUri, htmlHead))
         }
 
-        // 2. Standard origin paths
         val scheme = baseUri.scheme ?: "https"
         val resolvedHost = baseUri.host ?: host
         val portPart = if (baseUri.port != -1 && baseUri.port != 80 && baseUri.port != 443) {
@@ -151,7 +297,6 @@ object FaviconManager {
         candidates.add("$origin/favicon.png")
         candidates.add("$origin/favicon.ico")
 
-        // 3. Fallback icon services when sites block direct scraping or serve SVG-only icons
         candidates.add("https://www.google.com/s2/favicons?domain=$resolvedHost&sz=128")
         candidates.add("https://icons.duckduckgo.com/ip3/$resolvedHost.ico")
 

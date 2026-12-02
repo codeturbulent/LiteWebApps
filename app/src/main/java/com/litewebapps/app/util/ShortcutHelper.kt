@@ -41,8 +41,7 @@ object ShortcutHelper {
             Toast.makeText(context, R.string.shortcut_not_supported, Toast.LENGTH_SHORT).show()
             return
         }
-        val iconBmp = FaviconManager.getCachedIcon(context, app.id)
-            ?: FaviconManager.createMonogramIcon(app.name, app.accentColor)
+        val iconBmp = FaviconManager.getDisplayIconOrFallback(context, app)
         val launchIntent = buildLaunchIntent(context, app, separateWindow = true)
 
         val shortcut = ShortcutInfoCompat.Builder(context, "web_${app.id}")

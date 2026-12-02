@@ -24,6 +24,7 @@ import com.litewebapps.app.data.WebAppRepository
 import com.litewebapps.app.databinding.ActivityMainBinding
 import com.litewebapps.app.util.FaviconManager
 import com.litewebapps.app.util.ShortcutHelper
+import com.litewebapps.app.util.SvgPickerHelper
 import com.litewebapps.app.util.WebIsolationHelper
 import java.util.UUID
 
@@ -36,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var repository: WebAppRepository
     private lateinit var prefs: AppPreferences
     private lateinit var adapter: WebAppAdapter
+    private val svgPicker = SvgPickerHelper(this)
 
     private var allApps: List<WebAppItem> = emptyList()
     private var selectedFilter: String = FILTER_ALL
@@ -108,9 +110,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val openAddSheet: (View) -> Unit = {
-            AddEditWebAppSheet.show(this) { newItem ->
+            AddEditWebAppSheet.show(this, onPickSvg = svgPicker::pickSvg) { newItem ->
                 repository.save(newItem)
                 refreshCatalog()
+                adapter.notifyDataSetChanged()
             }
         }
         binding.fabAddApp.setOnClickListener(openAddSheet)
@@ -222,10 +225,13 @@ class MainActivity : AppCompatActivity() {
         popup.setOnMenuItemClickListener { menuItem ->
             when (menuItem.itemId) {
                 MENU_OPEN -> openWebApp(item)
-                MENU_EDIT -> AddEditWebAppSheet.show(this, item) { updated ->
+                MENU_EDIT -> AddEditWebAppSheet.show(this, item, onPickSvg = svgPicker::pickSvg) { updated ->
                     repository.save(updated)
-                    FaviconManager.deleteIcon(this, updated.id)
+                    if (updated.url != item.url) {
+                        FaviconManager.deleteIcon(this, updated.id)
+                    }
                     refreshCatalog()
+                    adapter.notifyDataSetChanged()
                 }
                 MENU_FAVORITE -> {
                     repository.save(item.copy(isFavorite = !item.isFavorite))

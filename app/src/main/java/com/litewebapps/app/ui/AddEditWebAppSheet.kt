@@ -1,18 +1,25 @@
 package com.litewebapps.app.ui
 
+import android.app.Activity
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.drawable.GradientDrawable
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.Toast
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.litewebapps.app.R
 import com.litewebapps.app.data.ExternalLinkMode
+import com.litewebapps.app.data.IconMode
 import com.litewebapps.app.data.WebAppItem
 import com.litewebapps.app.databinding.BottomSheetAddEditAppBinding
+import com.litewebapps.app.util.FaviconManager
 import java.util.UUID
 
 /**
@@ -22,6 +29,7 @@ object AddEditWebAppSheet {
     fun show(
         context: Context,
         existing: WebAppItem? = null,
+        onPickSvg: (((String) -> Unit) -> Unit)? = null,
         onSave: (WebAppItem) -> Unit
     ) {
         val dialog = BottomSheetDialog(context)
@@ -30,14 +38,21 @@ object AddEditWebAppSheet {
         dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
         dialog.behavior.skipCollapsed = true
 
+        val appId = existing?.id ?: UUID.randomUUID().toString()
         var selectedColor = existing?.accentColor ?: WebAppItem.DEFAULT_ACCENT_COLOR
         var selectedExternalMode = existing?.externalLinkMode ?: ExternalLinkMode.IN_APP
+        var selectedIconMode = existing?.iconMode ?: IconMode.FAVICON
+        var customSvgData = existing?.customSvg.orEmpty()
+        var renderedSvgPreview: Bitmap? = existing?.let {
+            FaviconManager.getCachedCustomSvgIcon(context, it.id)
+        }
 
         if (existing != null) {
             binding.tvSheetTitle.setText(R.string.edit_app)
             binding.etName.setText(existing.name)
             binding.etUrl.setText(existing.url)
             binding.etCategory.setText(existing.category)
+            binding.etIconLetter.setText(existing.customIconText)
             binding.swFavorite.isChecked = existing.isFavorite
             binding.swIsolate.isChecked = existing.isolateEnvironment
             binding.swDesktopMode.isChecked = existing.desktopMode
@@ -61,15 +76,93 @@ object AddEditWebAppSheet {
             binding.etCategory.setText("General")
         }
 
+        fun updateIconPreview() {
+            val labelText = binding.etIconLetter.text?.toString()?.trim().orEmpty()
+                .ifBlank { binding.etName.text?.toString()?.trim().orEmpty().ifBlank { "W" } }
+            val monogram = FaviconManager.createMonogramIcon(labelText, selectedColor)
+
+            binding.tilIconLetter.visibility =
+                if (selectedIconMode == IconMode.MONOGRAM) View.VISIBLE else View.GONE
+            binding.btnPickSvg.visibility =
+                if (selectedIconMode == IconMode.CUSTOM_SVG) View.VISIBLE else View.GONE
+
+            when (selectedIconMode) {
+                IconMode.FAVICON -> {
+                    val cached = existing?.let { FaviconManager.getCachedIcon(context, it.id) }
+                    binding.ivIconPreview.setImageBitmap(cached ?: monogram)
+                }
+                IconMode.MONOGRAM -> binding.ivIconPreview.setImageBitmap(monogram)
+                IconMode.CUSTOM_SVG -> {
+                    binding.btnPickSvg.text = if (customSvgData.isNotBlank()) {
+                        "Change Custom .svg Icon"
+                    } else {
+                        "Upload Custom .svg Icon"
+                    }
+                    binding.ivIconPreview.setImageBitmap(renderedSvgPreview ?: monogram)
+                }
+            }
+        }
+
+        binding.toggleIconMode.check(
+            when (selectedIconMode) {
+                IconMode.FAVICON -> R.id.btnIconFavicon
+                IconMode.MONOGRAM -> R.id.btnIconLetter
+                IconMode.CUSTOM_SVG -> R.id.btnIconSvg
+            }
+        )
+        updateIconPreview()
+
+        binding.toggleIconMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            selectedIconMode = when (checkedId) {
+                R.id.btnIconLetter -> IconMode.MONOGRAM
+                R.id.btnIconSvg -> IconMode.CUSTOM_SVG
+                else -> IconMode.FAVICON
+            }
+            updateIconPreview()
+        }
+
+        val previewTextWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) =
+                updateIconPreview()
+            override fun afterTextChanged(s: Editable?) = Unit
+        }
+        binding.etName.addTextChangedListener(previewTextWatcher)
+        binding.etIconLetter.addTextChangedListener(previewTextWatcher)
+
+        binding.btnPickSvg.setOnClickListener {
+            val picker = onPickSvg
+            if (picker == null) {
+                Toast.makeText(context, "SVG picker unavailable here", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            picker { svgText ->
+                customSvgData = svgText
+                val hostActivity = context as? Activity
+                if (hostActivity != null) {
+                    FaviconManager.renderSvgToCacheAsync(hostActivity, appId, svgText) { bmp ->
+                        renderedSvgPreview = bmp
+                        updateIconPreview()
+                        if (bmp == null) {
+                            Toast.makeText(context, "Could not preview SVG", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else {
+                    updateIconPreview()
+                }
+            }
+        }
+
         binding.sliderZoom.addOnChangeListener { _, value, _ ->
             binding.tvZoomLabel.text = "Text Zoom: ${value.toInt()}%"
         }
 
         renderColorSwatches(context, binding.colorSwatchRow, selectedColor) { color ->
             selectedColor = color
+            updateIconPreview()
         }
 
-        // Long press on isolate toggle lets power users pick external link behavior cleanly
         val modeLabels = arrayOf(
             "Open all links inside app",
             "Ask when leaving domain",
@@ -109,6 +202,11 @@ object AddEditWebAppSheet {
                 return@setOnClickListener
             }
 
+            if (selectedIconMode == IconMode.CUSTOM_SVG && customSvgData.isBlank()) {
+                Toast.makeText(context, "Please upload a .svg file or pick another icon style", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
             val rawName = binding.etName.text?.toString()?.trim().orEmpty()
             val fallbackName = try {
                 java.net.URI(normalizedUrl).host?.removePrefix("www.") ?: "Web App"
@@ -117,17 +215,18 @@ object AddEditWebAppSheet {
             }
             val finalName = rawName.ifBlank { fallbackName }
             val category = binding.etCategory.text?.toString()?.trim().orEmpty().ifBlank { "General" }
-
-            val id = existing?.id ?: UUID.randomUUID().toString()
-            val profileName = existing?.profileName?.ifBlank { "app_$id" } ?: "app_$id"
+            val profileName = existing?.profileName?.ifBlank { "app_$appId" } ?: "app_$appId"
 
             val result = WebAppItem(
-                id = id,
+                id = appId,
                 name = finalName,
                 url = normalizedUrl,
                 category = category,
                 isFavorite = binding.swFavorite.isChecked,
                 accentColor = selectedColor,
+                iconMode = selectedIconMode,
+                customIconText = binding.etIconLetter.text?.toString()?.trim().orEmpty(),
+                customSvg = customSvgData,
                 profileName = profileName,
                 isolateEnvironment = binding.swIsolate.isChecked,
                 desktopMode = binding.swDesktopMode.isChecked,

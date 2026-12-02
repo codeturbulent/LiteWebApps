@@ -15,6 +15,17 @@ enum class ExternalLinkMode(val key: String) {
     }
 }
 
+enum class IconMode(val key: String) {
+    FAVICON("favicon"),
+    MONOGRAM("monogram"),
+    CUSTOM_SVG("custom_svg");
+
+    companion object {
+        fun fromKey(key: String?): IconMode =
+            entries.firstOrNull { it.key == key } ?: FAVICON
+    }
+}
+
 /**
  * Represents a single saved web app entry and its isolated environment settings.
  */
@@ -25,6 +36,9 @@ data class WebAppItem(
     val category: String = "General",
     val isFavorite: Boolean = false,
     val accentColor: Int = DEFAULT_ACCENT_COLOR,
+    val iconMode: IconMode = IconMode.FAVICON,
+    val customIconText: String = "",
+    val customSvg: String = "",
     val profileName: String = "app_$id",
     val isolateEnvironment: Boolean = true,
     val desktopMode: Boolean = false,
@@ -66,6 +80,9 @@ data class WebAppItem(
         put("category", category)
         put("isFavorite", isFavorite)
         put("accentColor", accentColor)
+        put("iconMode", iconMode.key)
+        put("customIconText", customIconText)
+        put("customSvg", customSvg)
         put("profileName", profileName)
         put("isolateEnvironment", isolateEnvironment)
         put("desktopMode", desktopMode)
@@ -125,6 +142,9 @@ data class WebAppItem(
                 category = obj.optString("category", "General").ifBlank { "General" },
                 isFavorite = obj.optBoolean("isFavorite", false),
                 accentColor = obj.optInt("accentColor", DEFAULT_ACCENT_COLOR),
+                iconMode = IconMode.fromKey(obj.optString("iconMode")),
+                customIconText = obj.optString("customIconText", ""),
+                customSvg = obj.optString("customSvg", ""),
                 profileName = obj.optString("profileName").ifBlank { "app_$id" },
                 isolateEnvironment = obj.optBoolean("isolateEnvironment", true),
                 desktopMode = obj.optBoolean("desktopMode", false),

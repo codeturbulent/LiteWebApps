@@ -59,6 +59,7 @@ import com.litewebapps.app.databinding.ActivityWebAppBinding
 import com.litewebapps.app.util.AdBlockFilter
 import com.litewebapps.app.util.FaviconManager
 import com.litewebapps.app.util.ShortcutHelper
+import com.litewebapps.app.util.SvgPickerHelper
 import com.litewebapps.app.util.WebIsolationHelper
 import java.net.URI
 
@@ -72,6 +73,7 @@ class WebAppActivity : AppCompatActivity() {
     private lateinit var prefs: AppPreferences
     private lateinit var app: WebAppItem
     private lateinit var webView: WebView
+    private val svgPicker = SvgPickerHelper(this)
 
     private var boundProfile: Profile? = null
     private var defaultUserAgent: String = ""
@@ -230,8 +232,7 @@ class WebAppActivity : AppCompatActivity() {
 
     private fun setupTaskIdentity() {
         title = app.name
-        val iconBmp = FaviconManager.getCachedIcon(this, app.id)
-            ?: FaviconManager.createMonogramIcon(app.name, app.accentColor)
+        val iconBmp = FaviconManager.getDisplayIconOrFallback(this, app)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             setTaskDescription(
                 ActivityManager.TaskDescription.Builder()
@@ -785,7 +786,7 @@ class WebAppActivity : AppCompatActivity() {
                     }
                     5 -> launchExternalIntent(Uri.parse(currentUrl))
                     6 -> ShortcutHelper.pinShortcut(this, app)
-                    7 -> AddEditWebAppSheet.show(this, app) { updated ->
+                    7 -> AddEditWebAppSheet.show(this, app, onPickSvg = svgPicker::pickSvg) { updated ->
                         app = updated
                         repository.save(updated)
                         setupTaskIdentity()

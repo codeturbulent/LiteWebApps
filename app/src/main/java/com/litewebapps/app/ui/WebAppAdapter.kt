@@ -1,6 +1,5 @@
 package com.litewebapps.app.ui
 
-import android.graphics.Bitmap
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -59,16 +58,12 @@ class WebAppAdapter(
             ivIsolated.visibility = if (item.isolateEnvironment) View.VISIBLE else View.GONE
             ivFavorite.visibility = if (item.isFavorite) View.VISIBLE else View.GONE
 
-            // Immediate monogram fallback, then async favicon load
+            // Immediate icon/monogram display, then async favicon or SVG render if needed
             ivIcon.tag = item.id
-            val fallback: Bitmap = FaviconManager.createMonogramIcon(item.name, item.accentColor)
-            val cached = FaviconManager.getCachedIcon(itemView.context, item.id)
-            ivIcon.setImageBitmap(cached ?: fallback)
-            if (cached == null) {
-                FaviconManager.loadIconAsync(itemView.context, item) { bmp ->
-                    if (bmp != null && ivIcon.tag == item.id) {
-                        ivIcon.setImageBitmap(bmp)
-                    }
+            ivIcon.setImageBitmap(FaviconManager.getDisplayIconOrFallback(itemView.context, item))
+            FaviconManager.loadDisplayIconAsync(itemView.context, item) { bmp ->
+                if (bmp != null && ivIcon.tag == item.id) {
+                    ivIcon.setImageBitmap(bmp)
                 }
             }
 
