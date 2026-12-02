@@ -1,6 +1,9 @@
 package com.litewebapps.app.ui
 
+import android.content.Intent
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
@@ -125,6 +128,16 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         binding.btnCustomBlocklist.setOnClickListener { showCustomBlocklistDialog() }
+
+        binding.btnBatterySettings.setOnClickListener {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            if (pm.isIgnoringBatteryOptimizations(packageName)) {
+                Toast.makeText(this, "Battery optimization already unrestricted", Toast.LENGTH_SHORT).show()
+            }
+            runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        }
 
         binding.btnExportBackup.setOnClickListener {
             exportLauncher.launch("litewebapps-backup.json")

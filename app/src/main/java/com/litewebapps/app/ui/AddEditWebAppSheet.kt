@@ -63,6 +63,7 @@ object AddEditWebAppSheet {
             binding.swImmersive.isChecked = existing.immersiveMode
             binding.swShowToolbar.isChecked = existing.showToolbar
             binding.swPullRefresh.isChecked = existing.pullToRefresh
+            binding.swKeepAwake.isChecked = existing.keepAwakeInBackground
             binding.sliderZoom.value = existing.textZoom.toFloat()
             binding.tvZoomLabel.text = "Text Zoom: ${existing.textZoom}%"
             binding.swJavaScript.isChecked = existing.javaScriptEnabled
@@ -258,6 +259,7 @@ object AddEditWebAppSheet {
                 immersiveMode = binding.swImmersive.isChecked,
                 showToolbar = binding.swShowToolbar.isChecked,
                 pullToRefresh = binding.swPullRefresh.isChecked,
+                keepAwakeInBackground = binding.swKeepAwake.isChecked,
                 externalLinkMode = selectedExternalMode,
                 customCss = binding.etCustomCss.text?.toString()?.trim().orEmpty(),
                 customJs = binding.etCustomJs.text?.toString()?.trim().orEmpty(),

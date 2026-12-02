@@ -4,6 +4,9 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.DownloadManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -22,6 +25,7 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
@@ -40,6 +44,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -56,6 +61,7 @@ import com.litewebapps.app.data.ExternalLinkMode
 import com.litewebapps.app.data.WebAppItem
 import com.litewebapps.app.data.WebAppRepository
 import com.litewebapps.app.databinding.ActivityWebAppBinding
+import com.litewebapps.app.service.KeepAliveService
 import com.litewebapps.app.util.AdBlockFilter
 import com.litewebapps.app.util.BiometricHelper
 import com.litewebapps.app.util.CssThemeResolver
@@ -94,6 +100,18 @@ class WebAppActivity : AppCompatActivity() {
     @Volatile
     private var resolvedCustomCss: String = ""
     private var pageCommitted: Boolean = false
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(
+                this,
+                "Enable notifications to see the background keep-alive status",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     private data class PendingDownload(
         val url: String,
@@ -212,8 +230,22 @@ class WebAppActivity : AppCompatActivity() {
     private fun initializeWebViewAndLoad() {
         setupWebView()
         applyUiVisibility()
+        syncKeepAliveState()
         prepareCustomCss(forceRefresh = false)
         webView.loadUrl(app.normalizedUrl())
+    }
+
+    private fun syncKeepAliveState() {
+        if (app.keepAwakeInBackground) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !hasPerm(Manifest.permission.POST_NOTIFICATIONS)
+            ) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            KeepAliveService.start(this, app.id, app.name)
+        } else {
+            KeepAliveService.stop(this, app.id)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -221,10 +253,14 @@ class WebAppActivity : AppCompatActivity() {
         setIntent(intent)
         val target = resolveWebAppFromIntent(intent) ?: return
         if (target.id != app.id) {
+            KeepAliveService.stop(this, app.id)
             app = target
             setupTaskIdentity()
             applyUiVisibility()
-            webView.loadUrl(app.normalizedUrl())
+            syncKeepAliveState()
+            if (::webView.isInitialized) {
+                webView.loadUrl(app.normalizedUrl())
+            }
         }
     }
 
@@ -234,11 +270,14 @@ class WebAppActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        if (::webView.isInitialized) webView.onPause()
+        if (::webView.isInitialized && !app.keepAwakeInBackground) {
+            webView.onPause()
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
+        KeepAliveService.stop(this, app.id)
         popupDialogs.toList().forEach { runCatching { it.dismiss() } }
         popupDialogs.clear()
         if (::webView.isInitialized) {
@@ -296,6 +335,7 @@ class WebAppActivity : AppCompatActivity() {
         // Bind enclosed Chromium profile BEFORE any settings/navigation
         boundProfile = WebIsolationHelper.bindProfile(webView, app)
         defaultUserAgent = webView.settings.userAgentString
+        webView.addJavascriptInterface(WebNotificationBridge(), "LiteWebNotify")
 
         configureWebViewSettings()
         configureWebClients()
@@ -376,6 +416,7 @@ class WebAppActivity : AppCompatActivity() {
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 pageCommitted = true
+                injectBackgroundAndNotificationShims()
                 injectCustomCss()
             }
 
@@ -732,11 +773,85 @@ class WebAppActivity : AppCompatActivity() {
         webView.evaluateJavascript(jsCss, null)
     }
 
+    private fun injectBackgroundAndNotificationShims() {
+        if (!app.javaScriptEnabled || !::webView.isInitialized) return
+        val keepVisibleJs = if (app.keepAwakeInBackground) {
+            """
+            try {
+                Object.defineProperty(document, 'hidden', { configurable: true, get: function() { return false; } });
+                Object.defineProperty(document, 'visibilityState', { configurable: true, get: function() { return 'visible'; } });
+                Object.defineProperty(document, 'webkitHidden', { configurable: true, get: function() { return false; } });
+                document.hasFocus = function() { return true; };
+            } catch (e) {}
+            """.trimIndent()
+        } else {
+            ""
+        }
+        val notifyJs = """
+            (function() {
+                $keepVisibleJs
+                if (window.LiteWebNotify && !window.__litewebNotifyPatched) {
+                    window.__litewebNotifyPatched = true;
+                    var LiteNotification = function(title, options) {
+                        var body = (options && options.body) ? String(options.body) : '';
+                        try { window.LiteWebNotify.show(String(title || ''), body); } catch (e) {}
+                        this.title = title;
+                        this.body = body;
+                        this.close = function() {};
+                    };
+                    LiteNotification.permission = 'granted';
+                    LiteNotification.requestPermission = function(cb) {
+                        if (typeof cb === 'function') cb('granted');
+                        return Promise.resolve('granted');
+                    };
+                    window.Notification = LiteNotification;
+                }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(notifyJs, null)
+    }
+
     private fun injectCustomCode() {
         if (!app.javaScriptEnabled) return
+        injectBackgroundAndNotificationShims()
         injectCustomCss()
         if (app.customJs.isNotBlank()) {
             webView.evaluateJavascript(app.customJs, null)
+        }
+    }
+
+    private inner class WebNotificationBridge {
+        @JavascriptInterface
+        fun show(title: String?, body: String?) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !hasPerm(Manifest.permission.POST_NOTIFICATIONS)
+            ) {
+                return
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(KeepAliveService.WEB_NOTIFY_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    KeepAliveService.WEB_NOTIFY_CHANNEL_ID,
+                    "Web App Alerts",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+                nm.createNotificationChannel(channel)
+            }
+            val openIntent = ShortcutHelper.buildLaunchIntent(this@WebAppActivity, app, AppPreferences(this@WebAppActivity).separateWindows)
+            val pending = PendingIntent.getActivity(
+                this@WebAppActivity,
+                app.id.hashCode(),
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = NotificationCompat.Builder(this@WebAppActivity, KeepAliveService.WEB_NOTIFY_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_shield)
+                .setContentTitle(title?.ifBlank { app.name } ?: app.name)
+                .setContentText(body.orEmpty())
+                .setAutoCancel(true)
+                .setContentIntent(pending)
+                .build()
+            nm.notify((app.id + title).hashCode(), notification)
         }
     }
 
@@ -849,6 +964,7 @@ class WebAppActivity : AppCompatActivity() {
             "Go Home (${app.hostName()})",
             if (app.desktopMode) "Switch to Mobile Mode" else "Switch to Desktop Mode",
             if (app.adBlockEnabled) "Disable Ad Blocker" else "Enable Ad Blocker",
+            if (app.keepAwakeInBackground) "Keep Awake in Background: ON" else "Keep Awake in Background: OFF",
             "Copy Current URL",
             "Open in External Browser",
             "Pin Shortcut to Home Screen",
@@ -876,38 +992,51 @@ class WebAppActivity : AppCompatActivity() {
                         webView.reload()
                     }
                     4 -> {
+                        app = app.copy(keepAwakeInBackground = !app.keepAwakeInBackground)
+                        repository.save(app)
+                        syncKeepAliveState()
+                        injectBackgroundAndNotificationShims()
+                        val msg = if (app.keepAwakeInBackground) {
+                            "Keep Awake enabled (staying active in background)"
+                        } else {
+                            "Keep Awake disabled"
+                        }
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                    5 -> {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("URL", currentUrl))
                         Toast.makeText(this, "Copied URL", Toast.LENGTH_SHORT).show()
                     }
-                    5 -> launchExternalIntent(Uri.parse(currentUrl))
-                    6 -> ShortcutHelper.pinShortcut(this, app)
-                    7 -> AddEditWebAppSheet.show(this, app, onPickSvg = svgPicker::pickSvg, onPickCss = svgPicker::pickCss) { updated ->
+                    6 -> launchExternalIntent(Uri.parse(currentUrl))
+                    7 -> ShortcutHelper.pinShortcut(this, app)
+                    8 -> AddEditWebAppSheet.show(this, app, onPickSvg = svgPicker::pickSvg, onPickCss = svgPicker::pickCss) { updated ->
                         val cssChanged = updated.customCss != app.customCss
                         app = updated
                         repository.save(updated)
                         setupTaskIdentity()
                         configureWebViewSettings()
                         applyUiVisibility()
+                        syncKeepAliveState()
                         if (cssChanged) {
                             resolvedCustomCss = ""
                             prepareCustomCss(forceRefresh = true)
                         }
                         webView.reload()
                     }
-                    8 -> {
+                    9 -> {
                         WebIsolationHelper.clearAppEnvironment(app, webView)
                         webView.loadUrl(app.normalizedUrl())
                         Toast.makeText(this, R.string.data_cleared, Toast.LENGTH_SHORT).show()
                     }
-                    9 -> {
+                    10 -> {
                         startActivity(
                             Intent(this, MainActivity::class.java).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
                             }
                         )
                     }
-                    10 -> finishAndRemoveTask()
+                    11 -> finishAndRemoveTask()
                 }
             }
             .show()

@@ -237,6 +237,12 @@
             android:checked="true"
             android:text="Pull-to-Refresh" />
 
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/swKeepAwake"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Keep Page Awake in Background (uses ongoing notification)" />
+
         <TextView
             android:id="@+id/tvZoomLabel"
             android:layout_width="wrap_content"

@@ -56,6 +56,7 @@ data class WebAppItem(
     val immersiveMode: Boolean = false,
     val showToolbar: Boolean = true,
     val pullToRefresh: Boolean = true,
+    val keepAwakeInBackground: Boolean = false,
     val externalLinkMode: ExternalLinkMode = ExternalLinkMode.IN_APP,
     val customCss: String = "",
     val customJs: String = "",
@@ -101,6 +102,7 @@ data class WebAppItem(
         put("immersiveMode", immersiveMode)
         put("showToolbar", showToolbar)
         put("pullToRefresh", pullToRefresh)
+        put("keepAwakeInBackground", keepAwakeInBackground)
         put("externalLinkMode", externalLinkMode.key)
         put("customCss", customCss)
         put("customJs", customJs)
@@ -164,6 +166,7 @@ data class WebAppItem(
                 immersiveMode = obj.optBoolean("immersiveMode", false),
                 showToolbar = obj.optBoolean("showToolbar", true),
                 pullToRefresh = obj.optBoolean("pullToRefresh", true),
+                keepAwakeInBackground = obj.optBoolean("keepAwakeInBackground", false),
                 externalLinkMode = ExternalLinkMode.fromKey(obj.optString("externalLinkMode")),
                 customCss = obj.optString("customCss", ""),
                 customJs = obj.optString("customJs", ""),
