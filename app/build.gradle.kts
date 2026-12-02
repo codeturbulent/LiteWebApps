@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "com.litewebapps.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.litewebapps.app"
@@ -15,8 +15,10 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+    }
 
-        resourceConfigurations += listOf("en")
+    androidResources {
+        localeFilters += listOf("en")
     }
 
     signingConfigs {
