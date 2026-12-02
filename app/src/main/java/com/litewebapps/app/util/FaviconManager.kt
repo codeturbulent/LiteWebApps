@@ -282,6 +282,7 @@ object FaviconManager {
         }
         if (htmlHead != null) {
             candidates.addAll(extractIconLinks(baseUri, htmlHead))
+            candidates.addAll(extractManifestIcons(baseUri, htmlHead))
         }
 
         val scheme = baseUri.scheme ?: "https"
@@ -333,6 +334,44 @@ object FaviconManager {
             found.add(Candidate(resolved, relBonus + sizeScore))
         }
         return found.sortedByDescending { it.score }.map { it.url }
+    }
+
+    private fun extractManifestIcons(baseUri: URI, html: String): List<String> {
+        val manifestHref = LINK_TAG_REGEX.findAll(html).firstNotNullOfOrNull { match ->
+            val tag = match.value
+            val rel = ATTR_REL_REGEX.find(tag)?.groupValues?.getOrNull(1)?.lowercase()
+            if (rel == "manifest") ATTR_HREF_REGEX.find(tag)?.groupValues?.getOrNull(1)?.trim() else null
+        } ?: return emptyList()
+
+        val manifestUrl = try {
+            baseUri.resolve(manifestHref).toString()
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val (_, jsonBytes) = openWithRedirects(
+            manifestUrl,
+            "application/manifest+json,application/json,*/*;q=0.8",
+            maxBytes = 128 * 1024
+        ) ?: return emptyList()
+
+        return try {
+            val manifestUri = URI(manifestUrl)
+            val root = org.json.JSONObject(String(jsonBytes, Charsets.UTF_8))
+            val icons = root.optJSONArray("icons") ?: return emptyList()
+            val scored = mutableListOf<Pair<String, Int>>()
+            for (i in 0 until icons.length()) {
+                val obj = icons.optJSONObject(i) ?: continue
+                val src = obj.optString("src").trim()
+                if (src.isEmpty() || src.substringBefore('?').endsWith(".svg", ignoreCase = true)) continue
+                val resolved = runCatching { manifestUri.resolve(src).toString() }.getOrNull() ?: continue
+                val sizes = obj.optString("sizes")
+                val sizeVal = Regex("(\\d+)x\\d+").find(sizes)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 64
+                scored.add(resolved to sizeVal)
+            }
+            scored.sortedByDescending { it.second }.map { it.first }
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     private fun fetchHtmlHead(urlStr: String): Pair<String?, String?> {

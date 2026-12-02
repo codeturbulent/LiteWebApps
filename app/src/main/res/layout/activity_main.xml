@@ -28,6 +28,14 @@
                 android:paddingEnd="4dp">
 
                 <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSort"
+                    style="@style/Widget.Material3.Button.IconButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:contentDescription="Sort web apps"
+                    app:icon="@drawable/ic_sort" />
+
+                <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnToggleLayout"
                     style="@style/Widget.Material3.Button.IconButton"
                     android:layout_width="wrap_content"

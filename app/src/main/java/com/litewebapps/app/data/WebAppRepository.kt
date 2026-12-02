@@ -51,6 +51,17 @@ class WebAppRepository(private val context: Context) {
     }
 
     @Synchronized
+    fun saveOrder(orderedIds: List<String>) {
+        val byId = getAll().associateBy { it.id }.toMutableMap()
+        val reordered = mutableListOf<WebAppItem>()
+        for (id in orderedIds) {
+            byId.remove(id)?.let { reordered.add(it) }
+        }
+        reordered.addAll(byId.values)
+        writeAll(reordered)
+    }
+
+    @Synchronized
     fun markOpened(id: String) {
         val items = getAll().toMutableList()
         val index = items.indexOfFirst { it.id == id }

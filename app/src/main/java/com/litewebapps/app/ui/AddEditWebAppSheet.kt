@@ -54,6 +54,7 @@ object AddEditWebAppSheet {
             binding.etCategory.setText(existing.category)
             binding.etIconLetter.setText(existing.customIconText)
             binding.swFavorite.isChecked = existing.isFavorite
+            binding.swBiometricLock.isChecked = existing.requireBiometricLock
             binding.swIsolate.isChecked = existing.isolateEnvironment
             binding.swDesktopMode.isChecked = existing.desktopMode
             binding.swAdBlock.isChecked = existing.adBlockEnabled
@@ -223,6 +224,7 @@ object AddEditWebAppSheet {
                 url = normalizedUrl,
                 category = category,
                 isFavorite = binding.swFavorite.isChecked,
+                requireBiometricLock = binding.swBiometricLock.isChecked,
                 accentColor = selectedColor,
                 iconMode = selectedIconMode,
                 customIconText = binding.etIconLetter.text?.toString()?.trim().orEmpty(),

@@ -58,6 +58,16 @@
                     app:tint="?attr/colorPrimary" />
 
                 <ImageView
+                    android:id="@+id/ivLocked"
+                    android:layout_width="15dp"
+                    android:layout_height="15dp"
+                    android:layout_marginStart="4dp"
+                    android:contentDescription="Biometric locked"
+                    android:src="@drawable/ic_lock"
+                    android:visibility="gone"
+                    app:tint="?attr/colorPrimary" />
+
+                <ImageView
                     android:id="@+id/ivFavorite"
                     android:layout_width="16dp"
                     android:layout_height="16dp"

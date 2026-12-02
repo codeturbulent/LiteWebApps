@@ -35,6 +35,7 @@ data class WebAppItem(
     val url: String,
     val category: String = "General",
     val isFavorite: Boolean = false,
+    val requireBiometricLock: Boolean = false,
     val accentColor: Int = DEFAULT_ACCENT_COLOR,
     val iconMode: IconMode = IconMode.FAVICON,
     val customIconText: String = "",
@@ -79,6 +80,7 @@ data class WebAppItem(
         put("url", url)
         put("category", category)
         put("isFavorite", isFavorite)
+        put("requireBiometricLock", requireBiometricLock)
         put("accentColor", accentColor)
         put("iconMode", iconMode.key)
         put("customIconText", customIconText)
@@ -141,6 +143,7 @@ data class WebAppItem(
                 url = obj.optString("url", "https://example.com"),
                 category = obj.optString("category", "General").ifBlank { "General" },
                 isFavorite = obj.optBoolean("isFavorite", false),
+                requireBiometricLock = obj.optBoolean("requireBiometricLock", false),
                 accentColor = obj.optInt("accentColor", DEFAULT_ACCENT_COLOR),
                 iconMode = IconMode.fromKey(obj.optString("iconMode")),
                 customIconText = obj.optString("customIconText", ""),

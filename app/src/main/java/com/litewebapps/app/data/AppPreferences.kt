@@ -21,6 +21,10 @@ class AppPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_GRID_LAYOUT, true)
         set(value) = prefs.edit().putBoolean(KEY_GRID_LAYOUT, value).apply()
 
+    var sortOrder: Int
+        get() = prefs.getInt(KEY_SORT_ORDER, SORT_CUSTOM)
+        set(value) = prefs.edit().putInt(KEY_SORT_ORDER, value).apply()
+
     var separateWindows: Boolean
         get() = prefs.getBoolean(KEY_SEPARATE_WINDOWS, true)
         set(value) = prefs.edit().putBoolean(KEY_SEPARATE_WINDOWS, value).apply()
@@ -47,6 +51,7 @@ class AppPreferences(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_DYNAMIC_COLORS = "dynamic_colors"
         private const val KEY_GRID_LAYOUT = "grid_layout"
+        private const val KEY_SORT_ORDER = "sort_order"
         private const val KEY_SEPARATE_WINDOWS = "separate_windows"
         private const val KEY_GLOBAL_AD_BLOCK = "global_ad_block"
         private const val KEY_CUSTOM_BLOCKED_HOSTS = "custom_blocked_hosts"
@@ -54,5 +59,10 @@ class AppPreferences(context: Context) {
         const val THEME_SYSTEM = 0
         const val THEME_LIGHT = 1
         const val THEME_DARK = 2
+
+        const val SORT_CUSTOM = 0
+        const val SORT_RECENT = 1
+        const val SORT_NAME = 2
+        const val SORT_FAVORITES = 3
     }
 }

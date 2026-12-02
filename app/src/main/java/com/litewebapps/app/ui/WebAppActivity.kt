@@ -57,6 +57,7 @@ import com.litewebapps.app.data.WebAppItem
 import com.litewebapps.app.data.WebAppRepository
 import com.litewebapps.app.databinding.ActivityWebAppBinding
 import com.litewebapps.app.util.AdBlockFilter
+import com.litewebapps.app.util.BiometricHelper
 import com.litewebapps.app.util.FaviconManager
 import com.litewebapps.app.util.ShortcutHelper
 import com.litewebapps.app.util.SvgPickerHelper
@@ -183,11 +184,28 @@ class WebAppActivity : AppCompatActivity() {
 
         setupTaskIdentity()
         setupInsets()
-        setupWebView()
         setupNavigationControls()
         setupBackHandling()
-        applyUiVisibility()
 
+        if (app.requireBiometricLock && !BiometricHelper.consumeRecentUnlock(app.id)) {
+            binding.mainContent.visibility = View.INVISIBLE
+            BiometricHelper.authenticate(
+                activity = this,
+                appName = app.name,
+                onSuccess = {
+                    binding.mainContent.visibility = View.VISIBLE
+                    initializeWebViewAndLoad()
+                },
+                onCancel = { finishAndRemoveTask() }
+            )
+        } else {
+            initializeWebViewAndLoad()
+        }
+    }
+
+    private fun initializeWebViewAndLoad() {
+        setupWebView()
+        applyUiVisibility()
         webView.loadUrl(app.normalizedUrl())
     }
 
@@ -815,11 +833,11 @@ class WebAppActivity : AppCompatActivity() {
     private fun setupBackHandling() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (customView != null) {
+                if (customView != null && ::webView.isInitialized) {
                     webView.webChromeClient?.onHideCustomView()
                     return
                 }
-                if (webView.canGoBack()) {
+                if (::webView.isInitialized && webView.canGoBack()) {
                     webView.goBack()
                     return
                 }

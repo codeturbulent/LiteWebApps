@@ -13,8 +13,9 @@ android {
         applicationId = "com.litewebapps.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        val ciRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+        versionCode = ciRun ?: 1
+        versionName = if (ciRun != null) "1.0.$ciRun" else "1.0.0"
     }
 
     androidResources {
@@ -93,5 +94,6 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.2.0")
     implementation("androidx.webkit:webkit:1.18.0")
+    implementation("androidx.biometric:biometric:1.4.0")
     implementation("com.google.android.material:material:1.14.0")
 }

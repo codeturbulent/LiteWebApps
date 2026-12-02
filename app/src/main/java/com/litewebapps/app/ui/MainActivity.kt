@@ -13,7 +13,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipDrawable
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -22,6 +24,7 @@ import com.litewebapps.app.data.AppPreferences
 import com.litewebapps.app.data.WebAppItem
 import com.litewebapps.app.data.WebAppRepository
 import com.litewebapps.app.databinding.ActivityMainBinding
+import com.litewebapps.app.util.BiometricHelper
 import com.litewebapps.app.util.FaviconManager
 import com.litewebapps.app.util.ShortcutHelper
 import com.litewebapps.app.util.SvgPickerHelper
@@ -84,7 +87,39 @@ class MainActivity : AppCompatActivity() {
         )
         applyLayoutManager()
         binding.recyclerApps.adapter = adapter
+
+        val touchCallback = object : ItemTouchHelper.SimpleCallback(
+            ItemTouchHelper.UP or ItemTouchHelper.DOWN or ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT,
+            0
+        ) {
+            override fun isLongPressDragEnabled(): Boolean = canDragReorder()
+
+            override fun onMove(
+                rv: RecyclerView,
+                source: RecyclerView.ViewHolder,
+                target: RecyclerView.ViewHolder
+            ): Boolean {
+                adapter.moveItem(source.bindingAdapterPosition, target.bindingAdapterPosition)
+                return true
+            }
+
+            override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) = Unit
+
+            override fun clearView(rv: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
+                super.clearView(rv, viewHolder)
+                if (canDragReorder()) {
+                    repository.saveOrder(adapter.currentOrderIds())
+                    allApps = repository.getAll()
+                }
+            }
+        }
+        ItemTouchHelper(touchCallback).attachToRecyclerView(binding.recyclerApps)
     }
+
+    private fun canDragReorder(): Boolean =
+        prefs.sortOrder == AppPreferences.SORT_CUSTOM &&
+            selectedFilter == FILTER_ALL &&
+            searchQuery.isEmpty()
 
     private fun applyLayoutManager() {
         val grid = prefs.gridLayout
@@ -100,6 +135,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
+        binding.btnSort.setOnClickListener { showSortMenu(it) }
+
         binding.btnToggleLayout.setOnClickListener {
             prefs.gridLayout = !prefs.gridLayout
             applyLayoutManager()
@@ -199,15 +236,55 @@ class MainActivity : AppCompatActivity() {
             matchesFilter && matchesSearch
         }
 
-        adapter.submitList(filtered)
+        val sorted = when (prefs.sortOrder) {
+            AppPreferences.SORT_RECENT -> filtered.sortedByDescending { it.lastOpenedAt }
+            AppPreferences.SORT_NAME -> filtered.sortedBy { it.name.lowercase() }
+            AppPreferences.SORT_FAVORITES -> filtered.sortedWith(
+                compareByDescending<WebAppItem> { it.isFavorite }.thenBy { it.name.lowercase() }
+            )
+            else -> filtered
+        }
+
+        adapter.dragEnabled = canDragReorder()
+        adapter.submitList(sorted)
         val showEmpty = allApps.isEmpty()
         binding.emptyState.visibility = if (showEmpty) View.VISIBLE else View.GONE
         binding.recyclerApps.visibility = if (showEmpty) View.GONE else View.VISIBLE
     }
 
+    private fun showSortMenu(anchor: View) {
+        val sortLabels = arrayOf(
+            "Custom Order (Long-press & drag)",
+            "Recently Opened",
+            "Name (A–Z)",
+            "Favorites First"
+        )
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Sort Catalog")
+            .setSingleChoiceItems(sortLabels, prefs.sortOrder.coerceIn(0, 3)) { dialog, which ->
+                prefs.sortOrder = which
+                applyFilter()
+                if (which == AppPreferences.SORT_CUSTOM) {
+                    Toast.makeText(this, "Long-press and drag cards to reorder", Toast.LENGTH_SHORT).show()
+                }
+                dialog.dismiss()
+            }
+            .show()
+    }
+
     private fun openWebApp(item: WebAppItem) {
-        repository.markOpened(item.id)
-        ShortcutHelper.launchApp(this, item)
+        val launch: () -> Unit = {
+            repository.markOpened(item.id)
+            ShortcutHelper.launchApp(this, item)
+        }
+        if (item.requireBiometricLock) {
+            BiometricHelper.authenticate(this, item.name, onSuccess = {
+                BiometricHelper.markUnlocked(item.id)
+                launch()
+            })
+        } else {
+            launch()
+        }
     }
 
     private fun showItemMenu(item: WebAppItem, anchor: View) {
