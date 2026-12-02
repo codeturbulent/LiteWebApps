@@ -30,6 +30,7 @@ object AddEditWebAppSheet {
         context: Context,
         existing: WebAppItem? = null,
         onPickSvg: (((String) -> Unit) -> Unit)? = null,
+        onPickCss: (((String) -> Unit) -> Unit)? = null,
         onSave: (WebAppItem) -> Unit
     ) {
         val dialog = BottomSheetDialog(context)
@@ -152,6 +153,18 @@ object AddEditWebAppSheet {
                 } else {
                     updateIconPreview()
                 }
+            }
+        }
+
+        binding.btnPickCss.setOnClickListener {
+            val picker = onPickCss
+            if (picker == null) {
+                Toast.makeText(context, "CSS picker unavailable here", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            picker { cssText ->
+                binding.etCustomCss.setText(cssText)
+                Toast.makeText(context, "Loaded CSS theme (${cssText.length} chars)", Toast.LENGTH_SHORT).show()
             }
         }
 

@@ -147,7 +147,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val openAddSheet: (View) -> Unit = {
-            AddEditWebAppSheet.show(this, onPickSvg = svgPicker::pickSvg) { newItem ->
+            AddEditWebAppSheet.show(this, onPickSvg = svgPicker::pickSvg, onPickCss = svgPicker::pickCss) { newItem ->
                 repository.save(newItem)
                 refreshCatalog()
                 adapter.notifyDataSetChanged()
@@ -302,7 +302,7 @@ class MainActivity : AppCompatActivity() {
         popup.setOnMenuItemClickListener { menuItem ->
             when (menuItem.itemId) {
                 MENU_OPEN -> openWebApp(item)
-                MENU_EDIT -> AddEditWebAppSheet.show(this, item, onPickSvg = svgPicker::pickSvg) { updated ->
+                MENU_EDIT -> AddEditWebAppSheet.show(this, item, onPickSvg = svgPicker::pickSvg, onPickCss = svgPicker::pickCss) { updated ->
                     repository.save(updated)
                     if (updated.url != item.url) {
                         FaviconManager.deleteIcon(this, updated.id)

@@ -58,11 +58,13 @@ import com.litewebapps.app.data.WebAppRepository
 import com.litewebapps.app.databinding.ActivityWebAppBinding
 import com.litewebapps.app.util.AdBlockFilter
 import com.litewebapps.app.util.BiometricHelper
+import com.litewebapps.app.util.CssThemeResolver
 import com.litewebapps.app.util.FaviconManager
 import com.litewebapps.app.util.ShortcutHelper
 import com.litewebapps.app.util.SvgPickerHelper
 import com.litewebapps.app.util.WebIsolationHelper
 import java.net.URI
+import java.util.concurrent.Executors
 
 /**
  * Enclosed WebView container launching a single web app inside its own sandboxed profile & task.
@@ -88,6 +90,10 @@ class WebAppActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private val popupDialogs = mutableListOf<android.app.Dialog>()
+    private val cssExecutor = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var resolvedCustomCss: String = ""
+    private var pageCommitted: Boolean = false
 
     private data class PendingDownload(
         val url: String,
@@ -206,6 +212,7 @@ class WebAppActivity : AppCompatActivity() {
     private fun initializeWebViewAndLoad() {
         setupWebView()
         applyUiVisibility()
+        prepareCustomCss(forceRefresh = false)
         webView.loadUrl(app.normalizedUrl())
     }
 
@@ -238,6 +245,7 @@ class WebAppActivity : AppCompatActivity() {
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.destroy()
         }
+        cssExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -338,6 +346,9 @@ class WebAppActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val uri = request?.url ?: return null
+                if (app.customCss.isNotBlank() && CssThemeResolver.isVirtualAssetRequest(uri)) {
+                    return CssThemeResolver.serveVirtualAsset(this@WebAppActivity, uri)
+                }
                 if (prefs.globalAdBlock && app.adBlockEnabled &&
                     AdBlockFilter.shouldBlock(uri, prefs.customBlockedHosts)
                 ) {
@@ -355,6 +366,7 @@ class WebAppActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                pageCommitted = false
                 binding.progressBar.visibility = View.VISIBLE
                 updateNavButtons()
                 if (favicon != null && FaviconManager.saveIconIfBetter(this@WebAppActivity, app.id, favicon)) {
@@ -362,7 +374,13 @@ class WebAppActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                pageCommitted = true
+                injectCustomCss()
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
+                pageCommitted = true
                 binding.progressBar.visibility = View.GONE
                 binding.swipeRefresh.isRefreshing = false
                 updateNavButtons()
@@ -640,23 +658,83 @@ class WebAppActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun injectCustomCode() {
+    private fun prepareCustomCss(forceRefresh: Boolean) {
+        val raw = app.customCss.trim()
+        if (raw.isEmpty()) {
+            resolvedCustomCss = ""
+            return
+        }
+        // Set raw CSS immediately as initial fallback, then resolve @imports & external assets async
+        if (resolvedCustomCss.isEmpty()) {
+            resolvedCustomCss = raw
+        }
+        cssExecutor.execute {
+            val resolved = CssThemeResolver.resolveCss(this@WebAppActivity, raw, forceRefresh)
+            resolvedCustomCss = resolved
+            runOnUiThread {
+                if (pageCommitted && ::webView.isInitialized && !isDestroyed) {
+                    injectCustomCss()
+                }
+            }
+        }
+    }
+
+    private fun injectCustomCss() {
         if (!app.javaScriptEnabled) return
-        if (app.customCss.isNotBlank()) {
-            val b64 = Base64.encodeToString(app.customCss.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-            val jsCss = """
-                (function() {
+        val cssToApply = resolvedCustomCss.ifBlank { app.customCss.trim() }
+        if (cssToApply.isEmpty()) return
+        val b64 = Base64.encodeToString(cssToApply.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val jsCss = """
+            (function() {
+                var key = '$b64';
+                function decodeCss() {
+                    var bytes = Uint8Array.from(atob(key), function(c) { return c.charCodeAt(0); });
+                    return new TextDecoder('utf-8').decode(bytes);
+                }
+                function applyCss() {
+                    try {
+                        if (document.adoptedStyleSheets !== undefined && typeof CSSStyleSheet !== 'undefined') {
+                            if (!window.__litewebSheet) {
+                                window.__litewebSheet = new CSSStyleSheet();
+                            }
+                            if (window.__litewebSheetKey !== key) {
+                                window.__litewebSheet.replaceSync(decodeCss());
+                                window.__litewebSheetKey = key;
+                            }
+                            var sheets = Array.prototype.slice.call(document.adoptedStyleSheets);
+                            if (sheets.indexOf(window.__litewebSheet) === -1) {
+                                sheets.push(window.__litewebSheet);
+                                document.adoptedStyleSheets = sheets;
+                            }
+                            return;
+                        }
+                    } catch (e) {}
+                    var css = decodeCss();
                     var style = document.getElementById('litewebapps-custom-css');
                     if (!style) {
                         style = document.createElement('style');
                         style.id = 'litewebapps-custom-css';
                         (document.head || document.documentElement).appendChild(style);
                     }
-                    style.textContent = atob('$b64');
-                })();
-            """.trimIndent()
-            webView.evaluateJavascript(jsCss, null)
-        }
+                    if (style.textContent !== css) style.textContent = css;
+                }
+                applyCss();
+                if (!window.__litewebCssGuard && document.documentElement) {
+                    window.__litewebCssGuard = true;
+                    var timer = null;
+                    new MutationObserver(function() {
+                        if (timer) return;
+                        timer = setTimeout(function() { timer = null; applyCss(); }, 300);
+                    }).observe(document.head || document.documentElement, { childList: true });
+                }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(jsCss, null)
+    }
+
+    private fun injectCustomCode() {
+        if (!app.javaScriptEnabled) return
+        injectCustomCss()
         if (app.customJs.isNotBlank()) {
             webView.evaluateJavascript(app.customJs, null)
         }
@@ -804,12 +882,17 @@ class WebAppActivity : AppCompatActivity() {
                     }
                     5 -> launchExternalIntent(Uri.parse(currentUrl))
                     6 -> ShortcutHelper.pinShortcut(this, app)
-                    7 -> AddEditWebAppSheet.show(this, app, onPickSvg = svgPicker::pickSvg) { updated ->
+                    7 -> AddEditWebAppSheet.show(this, app, onPickSvg = svgPicker::pickSvg, onPickCss = svgPicker::pickCss) { updated ->
+                        val cssChanged = updated.customCss != app.customCss
                         app = updated
                         repository.save(updated)
                         setupTaskIdentity()
                         configureWebViewSettings()
                         applyUiVisibility()
+                        if (cssChanged) {
+                            resolvedCustomCss = ""
+                            prepareCustomCss(forceRefresh = true)
+                        }
                         webView.reload()
                     }
                     8 -> {
