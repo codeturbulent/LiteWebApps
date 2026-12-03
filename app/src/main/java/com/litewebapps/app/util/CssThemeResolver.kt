@@ -2,6 +2,7 @@ package com.litewebapps.app.util
 
 import android.content.Context
 import android.net.Uri
+import android.util.LruCache
 import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -10,7 +11,6 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Resolves @import rules and rewrites external url(...) assets to same-origin virtual endpoints
@@ -32,24 +32,28 @@ object CssThemeResolver {
     )
     private val CHARSET_REGEX = Regex("""@charset\s+(['"])[^'"]+\1\s*;""", RegexOption.IGNORE_CASE)
 
-    private val resolvedCache = ConcurrentHashMap<String, String>()
+    private val resolvedCache = object : LruCache<String, String>(4 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: String): Int = value.length * 2
+    }
 
     fun resolveCss(context: Context, rawCss: String, forceRefresh: Boolean = false): String {
         val trimmed = rawCss.trim()
         if (trimmed.isEmpty()) return ""
         val key = sha256(trimmed)
         if (!forceRefresh) {
-            resolvedCache[key]?.let { return it }
+            synchronized(resolvedCache) { resolvedCache.get(key) }?.let { return it }
         }
         val visited = HashSet<String>()
         val resolved = resolveRecursive(context, trimmed, baseUri = null, depth = 0, visited = visited)
             .replace(CHARSET_REGEX, "")
-        resolvedCache[key] = resolved
+        if (resolved.length * 2 <= 2 * 1024 * 1024) {
+            synchronized(resolvedCache) { resolvedCache.put(key, resolved) }
+        }
         return resolved
     }
 
     fun clearCache(context: Context) {
-        resolvedCache.clear()
+        synchronized(resolvedCache) { resolvedCache.evictAll() }
         File(context.cacheDir, "css_assets").deleteRecursively()
     }
 

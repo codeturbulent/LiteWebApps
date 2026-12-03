@@ -27,6 +27,7 @@ import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -88,7 +89,7 @@ class WebAppActivity : AppCompatActivity() {
     private var defaultUserAgent: String = ""
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
-    private var pendingWebPermissionRequest: PermissionRequest? = null
+    private val pendingWebPermissionRequests = ArrayDeque<PermissionRequest>()
     private var pendingGeoOrigin: String? = null
     private var pendingGeoCallback: GeolocationPermissions.Callback? = null
     private var pendingDownload: PendingDownload? = null
@@ -99,7 +100,22 @@ class WebAppActivity : AppCompatActivity() {
     private val cssExecutor = Executors.newSingleThreadExecutor()
     @Volatile
     private var resolvedCustomCss: String = ""
+    @Volatile
+    private var preparedCssKey: String = ""
+    @Volatile
+    private var preparedCssJs: String = ""
+    private var injectedCssKeyForPage: String = ""
     private var pageCommitted: Boolean = false
+    @Volatile
+    private var adBlockGlobalEnabled: Boolean = true
+    @Volatile
+    private var customBlockedHosts: Set<String> = emptySet()
+    @Volatile
+    private var pageAtScrollTop: Boolean = true
+    @Volatile
+    private var webMediaOrCallActive: Boolean = false
+    private var micPermissionGrantedInSession: Boolean = false
+    private var lastSavedState: Bundle? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -143,9 +159,10 @@ class WebAppActivity : AppCompatActivity() {
     private val runtimePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        pendingWebPermissionRequest?.let { req ->
-            pendingWebPermissionRequest = null
+        while (pendingWebPermissionRequests.isNotEmpty()) {
+            val req = pendingWebPermissionRequests.removeFirst()
             val grantedResources = mutableListOf<String>()
+            var grantedMic = false
             for (res in req.resources) {
                 when (res) {
                     PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
@@ -155,11 +172,18 @@ class WebAppActivity : AppCompatActivity() {
                     PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
                         if (grants[Manifest.permission.RECORD_AUDIO] == true || hasPerm(Manifest.permission.RECORD_AUDIO)) {
                             grantedResources.add(res)
+                            grantedMic = true
                         }
                     else -> grantedResources.add(res)
                 }
             }
             if (grantedResources.isNotEmpty()) {
+                if (grantedMic) {
+                    micPermissionGrantedInSession = true
+                    webMediaOrCallActive = true
+                    syncKeepAliveState(promptNotifications = false)
+                    updateRendererPriority()
+                }
                 req.grant(grantedResources.toTypedArray())
             } else {
                 req.deny()
@@ -197,6 +221,8 @@ class WebAppActivity : AppCompatActivity() {
 
         repository = WebAppRepository(this)
         prefs = AppPreferences(this)
+        refreshAdBlockCache()
+        lastSavedState = savedInstanceState
 
         val resolvedApp = resolveWebAppFromIntent(intent)
         if (resolvedApp == null) {
@@ -218,33 +244,69 @@ class WebAppActivity : AppCompatActivity() {
                 appName = app.name,
                 onSuccess = {
                     binding.mainContent.visibility = View.VISIBLE
-                    initializeWebViewAndLoad()
+                    initializeWebViewAndLoad(lastSavedState)
                 },
                 onCancel = { finishAndRemoveTask() }
             )
         } else {
-            initializeWebViewAndLoad()
+            initializeWebViewAndLoad(savedInstanceState)
         }
     }
 
-    private fun initializeWebViewAndLoad() {
-        setupWebView()
-        applyUiVisibility()
-        syncKeepAliveState()
-        prepareCustomCss(forceRefresh = false)
-        webView.loadUrl(app.normalizedUrl())
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::webView.isInitialized) {
+            webView.saveState(outState)
+        }
     }
 
-    private fun syncKeepAliveState() {
-        if (app.keepAwakeInBackground) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+    private fun refreshAdBlockCache() {
+        adBlockGlobalEnabled = prefs.globalAdBlock
+        customBlockedHosts = prefs.customBlockedHosts
+    }
+
+    private fun shouldStayAwake(): Boolean =
+        app.keepAwakeInBackground || webMediaOrCallActive
+
+    private fun initializeWebViewAndLoad(savedInstanceState: Bundle?) {
+        setupWebView()
+        applyUiVisibility()
+        syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
+        updateRendererPriority()
+        prepareCustomCss(forceRefresh = false)
+        val restored = savedInstanceState?.let { webView.restoreState(it) }
+        if (restored == null) {
+            webView.loadUrl(app.normalizedUrl())
+        }
+        lastSavedState = null
+    }
+
+    private fun syncKeepAliveState(promptNotifications: Boolean = false) {
+        if (!::app.isInitialized) return
+        if (shouldStayAwake()) {
+            if (promptNotifications &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 !hasPerm(Manifest.permission.POST_NOTIFICATIONS)
             ) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
-            KeepAliveService.start(this, app.id, app.name)
+            KeepAliveService.start(
+                context = this,
+                appId = app.id,
+                appName = app.name,
+                hasMic = micPermissionGrantedInSession && webMediaOrCallActive,
+                hasMedia = webMediaOrCallActive || app.keepAwakeInBackground
+            )
         } else {
             KeepAliveService.stop(this, app.id)
+        }
+    }
+
+    private fun updateRendererPriority() {
+        if (!::webView.isInitialized) return
+        val waivedWhenNotVisible = !shouldStayAwake()
+        runCatching {
+            webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, waivedWhenNotVisible)
         }
     }
 
@@ -254,10 +316,14 @@ class WebAppActivity : AppCompatActivity() {
         val target = resolveWebAppFromIntent(intent) ?: return
         if (target.id != app.id) {
             KeepAliveService.stop(this, app.id)
+            webMediaOrCallActive = false
+            micPermissionGrantedInSession = false
             app = target
             setupTaskIdentity()
             applyUiVisibility()
-            syncKeepAliveState()
+            syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
+            updateRendererPriority()
+            prepareCustomCss(forceRefresh = true)
             if (::webView.isInitialized) {
                 webView.loadUrl(app.normalizedUrl())
             }
@@ -266,18 +332,27 @@ class WebAppActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::webView.isInitialized) webView.onResume()
+        refreshAdBlockCache()
+        if (::webView.isInitialized) {
+            webView.onResume()
+            updateRendererPriority()
+        }
     }
 
     override fun onPause() {
-        if (::webView.isInitialized && !app.keepAwakeInBackground) {
+        if (::webView.isInitialized && !shouldStayAwake()) {
             webView.onPause()
         }
         super.onPause()
     }
 
     override fun onDestroy() {
-        KeepAliveService.stop(this, app.id)
+        if (::app.isInitialized) {
+            KeepAliveService.stop(this, app.id)
+        }
+        while (pendingWebPermissionRequests.isNotEmpty()) {
+            runCatching { pendingWebPermissionRequests.removeFirst().deny() }
+        }
         popupDialogs.toList().forEach { runCatching { it.dismiss() } }
         popupDialogs.clear()
         if (::webView.isInitialized) {
@@ -297,7 +372,6 @@ class WebAppActivity : AppCompatActivity() {
 
     private fun setupTaskIdentity() {
         title = app.name
-        val iconBmp = FaviconManager.getDisplayIconOrFallback(this, app)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             setTaskDescription(
                 ActivityManager.TaskDescription.Builder()
@@ -306,6 +380,7 @@ class WebAppActivity : AppCompatActivity() {
                     .build()
             )
         } else {
+            val iconBmp = FaviconManager.getDisplayIconOrFallback(this, app)
             @Suppress("DEPRECATION")
             setTaskDescription(ActivityManager.TaskDescription(app.name, iconBmp, app.accentColor))
         }
@@ -336,9 +411,12 @@ class WebAppActivity : AppCompatActivity() {
         boundProfile = WebIsolationHelper.bindProfile(webView, app)
         defaultUserAgent = webView.settings.userAgentString
         webView.addJavascriptInterface(WebNotificationBridge(), "LiteWebNotify")
+        webView.addJavascriptInterface(WebScrollBridge(), "LiteWebScroll")
+        webView.addJavascriptInterface(WebCallBridge(), "LiteWebCall")
 
         configureWebViewSettings()
         configureWebClients()
+        updateRendererPriority()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -376,7 +454,9 @@ class WebAppActivity : AppCompatActivity() {
 
         binding.swipeRefresh.isEnabled = app.pullToRefresh
         binding.swipeRefresh.setOnRefreshListener { webView.reload() }
-        binding.swipeRefresh.setOnChildScrollUpCallback { _, _ -> webView.scrollY > 0 }
+        binding.swipeRefresh.setOnChildScrollUpCallback { _, _ ->
+            webView.scrollY > 0 || webView.canScrollVertically(-1) || (app.javaScriptEnabled && !pageAtScrollTop)
+        }
     }
 
     private fun configureWebClients() {
@@ -389,8 +469,8 @@ class WebAppActivity : AppCompatActivity() {
                 if (app.customCss.isNotBlank() && CssThemeResolver.isVirtualAssetRequest(uri)) {
                     return CssThemeResolver.serveVirtualAsset(this@WebAppActivity, uri)
                 }
-                if (prefs.globalAdBlock && app.adBlockEnabled &&
-                    AdBlockFilter.shouldBlock(uri, prefs.customBlockedHosts)
+                if (adBlockGlobalEnabled && app.adBlockEnabled &&
+                    AdBlockFilter.shouldBlock(uri, customBlockedHosts)
                 ) {
                     return AdBlockFilter.emptyResponse()
                 }
@@ -407,10 +487,14 @@ class WebAppActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 pageCommitted = false
+                pageAtScrollTop = true
+                injectedCssKeyForPage = ""
                 binding.progressBar.visibility = View.VISIBLE
                 updateNavButtons()
-                if (favicon != null && FaviconManager.saveIconIfBetter(this@WebAppActivity, app.id, favicon)) {
-                    setupTaskIdentity()
+                if (favicon != null) {
+                    FaviconManager.saveIconIfBetterAsync(this@WebAppActivity, app.id, favicon) {
+                        if (!isDestroyed) setupTaskIdentity()
+                    }
                 }
             }
 
@@ -426,6 +510,19 @@ class WebAppActivity : AppCompatActivity() {
                 binding.swipeRefresh.isRefreshing = false
                 updateNavButtons()
                 injectCustomCode()
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                if (view != webView || isFinishing || isDestroyed) return true
+                val lastUrl = view.url ?: app.normalizedUrl()
+                binding.webContainer.removeView(webView)
+                runCatching { webView.destroy() }
+                setupWebView()
+                webView.loadUrl(lastUrl)
+                return true
             }
 
             override fun onReceivedHttpAuthRequest(
@@ -456,8 +553,10 @@ class WebAppActivity : AppCompatActivity() {
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
-                if (icon != null && FaviconManager.saveIconIfBetter(this@WebAppActivity, app.id, icon)) {
-                    setupTaskIdentity()
+                if (icon != null) {
+                    FaviconManager.saveIconIfBetterAsync(this@WebAppActivity, app.id, icon) {
+                        if (!isDestroyed) setupTaskIdentity()
+                    }
                 }
             }
 
@@ -476,31 +575,44 @@ class WebAppActivity : AppCompatActivity() {
                     return
                 }
                 val needed = mutableListOf<String>()
-                val directGrant = mutableListOf<String>()
+                var wantsAudio = false
                 for (res in request.resources) {
                     when (res) {
                         PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
-                            if (hasPerm(Manifest.permission.CAMERA)) {
-                                directGrant.add(res)
-                            } else {
+                            if (!hasPerm(Manifest.permission.CAMERA)) {
                                 needed.add(Manifest.permission.CAMERA)
                             }
                         }
                         PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {
-                            if (hasPerm(Manifest.permission.RECORD_AUDIO)) {
-                                directGrant.add(res)
-                            } else {
+                            wantsAudio = true
+                            if (!hasPerm(Manifest.permission.RECORD_AUDIO)) {
                                 needed.add(Manifest.permission.RECORD_AUDIO)
                             }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                !hasPerm(Manifest.permission.BLUETOOTH_CONNECT)
+                            ) {
+                                needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+                            }
                         }
-                        else -> directGrant.add(res)
                     }
                 }
                 if (needed.isEmpty()) {
+                    if (wantsAudio) {
+                        micPermissionGrantedInSession = true
+                        webMediaOrCallActive = true
+                        syncKeepAliveState(promptNotifications = false)
+                        updateRendererPriority()
+                    }
                     request.grant(request.resources)
                 } else {
-                    pendingWebPermissionRequest = request
-                    runtimePermissionLauncher.launch(needed.toTypedArray())
+                    pendingWebPermissionRequests.addLast(request)
+                    runtimePermissionLauncher.launch(needed.distinct().toTypedArray())
+                }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                if (request != null) {
+                    pendingWebPermissionRequests.remove(request)
                 }
             }
 
@@ -677,6 +789,19 @@ class WebAppActivity : AppCompatActivity() {
         }
 
         popupWebView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val uri = request?.url ?: return null
+                if (adBlockGlobalEnabled && app.adBlockEnabled &&
+                    AdBlockFilter.shouldBlock(uri, customBlockedHosts)
+                ) {
+                    return AdBlockFilter.emptyResponse()
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase().orEmpty()
@@ -685,6 +810,14 @@ class WebAppActivity : AppCompatActivity() {
                     return true
                 }
                 return false
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                runCatching { dialog.dismiss() }
+                return true
             }
         }
         popupWebView.webChromeClient = object : WebChromeClient() {
@@ -703,15 +836,16 @@ class WebAppActivity : AppCompatActivity() {
         val raw = app.customCss.trim()
         if (raw.isEmpty()) {
             resolvedCustomCss = ""
+            preparedCssKey = ""
+            preparedCssJs = ""
             return
         }
-        // Set raw CSS immediately as initial fallback, then resolve @imports & external assets async
         if (resolvedCustomCss.isEmpty()) {
-            resolvedCustomCss = raw
+            updatePreparedCssPayload(raw)
         }
         cssExecutor.execute {
             val resolved = CssThemeResolver.resolveCss(this@WebAppActivity, raw, forceRefresh)
-            resolvedCustomCss = resolved
+            updatePreparedCssPayload(resolved)
             runOnUiThread {
                 if (pageCommitted && ::webView.isInitialized && !isDestroyed) {
                     injectCustomCss()
@@ -720,17 +854,32 @@ class WebAppActivity : AppCompatActivity() {
         }
     }
 
-    private fun injectCustomCss() {
-        if (!app.javaScriptEnabled) return
-        val cssToApply = resolvedCustomCss.ifBlank { app.customCss.trim() }
-        if (cssToApply.isEmpty()) return
-        val b64 = Base64.encodeToString(cssToApply.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        val jsCss = """
+    private fun updatePreparedCssPayload(cssText: String) {
+        resolvedCustomCss = cssText
+        val trimmed = cssText.trim()
+        if (trimmed.isEmpty()) {
+            preparedCssKey = ""
+            preparedCssJs = ""
+            return
+        }
+        val b64 = Base64.encodeToString(trimmed.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val key = b64.hashCode().toString()
+        preparedCssKey = key
+        preparedCssJs = """
             (function() {
-                var key = '$b64';
+                var key = '$key';
+                var b64 = '$b64';
                 function decodeCss() {
-                    var bytes = Uint8Array.from(atob(key), function(c) { return c.charCodeAt(0); });
+                    var bytes = Uint8Array.from(atob(b64), function(c) { return c.charCodeAt(0); });
                     return new TextDecoder('utf-8').decode(bytes);
+                }
+                function isCssApplied() {
+                    if (window.__litewebSheet && document.adoptedStyleSheets) {
+                        return window.__litewebSheetKey === key &&
+                            Array.prototype.indexOf.call(document.adoptedStyleSheets, window.__litewebSheet) !== -1;
+                    }
+                    var style = document.getElementById('litewebapps-custom-css');
+                    return !!(style && style.dataset.lwKey === key);
                 }
                 function applyCss() {
                     try {
@@ -750,46 +899,174 @@ class WebAppActivity : AppCompatActivity() {
                             return;
                         }
                     } catch (e) {}
-                    var css = decodeCss();
                     var style = document.getElementById('litewebapps-custom-css');
                     if (!style) {
                         style = document.createElement('style');
                         style.id = 'litewebapps-custom-css';
                         (document.head || document.documentElement).appendChild(style);
                     }
-                    if (style.textContent !== css) style.textContent = css;
+                    if (style.dataset.lwKey !== key) {
+                        style.textContent = decodeCss();
+                        style.dataset.lwKey = key;
+                    }
                 }
                 applyCss();
                 if (!window.__litewebCssGuard && document.documentElement) {
                     window.__litewebCssGuard = true;
                     var timer = null;
                     new MutationObserver(function() {
+                        if (isCssApplied()) return;
                         if (timer) return;
-                        timer = setTimeout(function() { timer = null; applyCss(); }, 300);
+                        timer = setTimeout(function() {
+                            timer = null;
+                            if (!isCssApplied()) applyCss();
+                        }, 300);
                     }).observe(document.head || document.documentElement, { childList: true });
                 }
             })();
         """.trimIndent()
-        webView.evaluateJavascript(jsCss, null)
+    }
+
+    private fun injectCustomCss() {
+        if (!app.javaScriptEnabled) return
+        val key = preparedCssKey
+        val js = preparedCssJs
+        if (key.isEmpty() || js.isEmpty() || injectedCssKeyForPage == key) return
+        injectedCssKeyForPage = key
+        webView.evaluateJavascript(js, null)
     }
 
     private fun injectBackgroundAndNotificationShims() {
         if (!app.javaScriptEnabled || !::webView.isInitialized) return
-        val keepVisibleJs = if (app.keepAwakeInBackground) {
-            """
-            try {
-                Object.defineProperty(document, 'hidden', { configurable: true, get: function() { return false; } });
-                Object.defineProperty(document, 'visibilityState', { configurable: true, get: function() { return 'visible'; } });
-                Object.defineProperty(document, 'webkitHidden', { configurable: true, get: function() { return false; } });
-                document.hasFocus = function() { return true; };
-            } catch (e) {}
-            """.trimIndent()
-        } else {
-            ""
-        }
-        val notifyJs = """
+        val keepVisible = shouldStayAwake()
+        val shimJs = """
             (function() {
-                $keepVisibleJs
+                window.__litewebKeepVisible = $keepVisible;
+                if (!window.__litewebVisibilityPatched) {
+                    window.__litewebVisibilityPatched = true;
+                    try {
+                        var docProto = Document.prototype;
+                        var origHidden = Object.getOwnPropertyDescriptor(docProto, 'hidden');
+                        var origVisState = Object.getOwnPropertyDescriptor(docProto, 'visibilityState');
+                        var origWebkitHidden = Object.getOwnPropertyDescriptor(docProto, 'webkitHidden');
+                        var origHasFocus = document.hasFocus.bind(document);
+
+                        Object.defineProperty(document, 'hidden', {
+                            configurable: true,
+                            get: function() {
+                                if (window.__litewebKeepVisible) return false;
+                                return origHidden && origHidden.get ? origHidden.get.call(document) : false;
+                            }
+                        });
+                        Object.defineProperty(document, 'visibilityState', {
+                            configurable: true,
+                            get: function() {
+                                if (window.__litewebKeepVisible) return 'visible';
+                                return origVisState && origVisState.get ? origVisState.get.call(document) : 'visible';
+                            }
+                        });
+                        Object.defineProperty(document, 'webkitHidden', {
+                            configurable: true,
+                            get: function() {
+                                if (window.__litewebKeepVisible) return false;
+                                return origWebkitHidden && origWebkitHidden.get ? origWebkitHidden.get.call(document) : false;
+                            }
+                        });
+                        document.hasFocus = function() {
+                            return window.__litewebKeepVisible ? true : origHasFocus();
+                        };
+                        var swallowIfActive = function(e) {
+                            if (window.__litewebKeepVisible) {
+                                e.stopImmediatePropagation();
+                            }
+                        };
+                        document.addEventListener('visibilitychange', swallowIfActive, true);
+                        window.addEventListener('visibilitychange', swallowIfActive, true);
+                        window.addEventListener('pagehide', swallowIfActive, true);
+                    } catch (e) {}
+                }
+
+                if (!window.__litewebScrollPatched && window.LiteWebScroll) {
+                    window.__litewebScrollPatched = true;
+                    window.addEventListener('touchstart', function(e) {
+                        try {
+                            var atTop = (window.scrollY || document.documentElement.scrollTop || 0) <= 1;
+                            if (atTop) {
+                                var el = e.target;
+                                while (el && el !== document && el !== document.documentElement) {
+                                    if (el.scrollTop && el.scrollTop > 1) {
+                                        atTop = false;
+                                        break;
+                                    }
+                                    el = el.parentElement;
+                                }
+                            }
+                            window.LiteWebScroll.setAtTop(!!atTop);
+                        } catch (err) {}
+                    }, { passive: true, capture: true });
+                }
+
+                if (!window.__litewebCallPatched && window.LiteWebCall) {
+                    window.__litewebCallPatched = true;
+                    try {
+                        var activePeers = new Set();
+                        var activeMicTracks = new Set();
+                        var syncCall = function() {
+                            var hasMic = activeMicTracks.size > 0;
+                            var hasPeer = activePeers.size > 0;
+                            try { window.LiteWebCall.setCallActive(hasMic || hasPeer, hasMic); } catch (e) {}
+                        };
+                        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+                            var origGum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                            navigator.mediaDevices.getUserMedia = function(constraints) {
+                                return origGum(constraints).then(function(stream) {
+                                    try {
+                                        var tracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
+                                        tracks.forEach(function(t) {
+                                            if (t.readyState === 'live') {
+                                                activeMicTracks.add(t);
+                                                t.addEventListener('ended', function() {
+                                                    activeMicTracks.delete(t);
+                                                    syncCall();
+                                                });
+                                            }
+                                        });
+                                        syncCall();
+                                    } catch (e) {}
+                                    return stream;
+                                });
+                            };
+                        }
+                        if (window.RTCPeerConnection) {
+                            var OrigRtc = window.RTCPeerConnection;
+                            window.RTCPeerConnection = function() {
+                                var pc = new (Function.prototype.bind.apply(OrigRtc, [null].concat(Array.prototype.slice.call(arguments))))();
+                                try {
+                                    var updatePc = function() {
+                                        var st = pc.connectionState || pc.iceConnectionState || '';
+                                        if (st === 'connected' || st === 'connecting' || st === 'checking') {
+                                            activePeers.add(pc);
+                                        } else if (st === 'closed' || st === 'failed' || st === 'disconnected') {
+                                            activePeers.delete(pc);
+                                        }
+                                        syncCall();
+                                    };
+                                    pc.addEventListener('connectionstatechange', updatePc);
+                                    pc.addEventListener('iceconnectionstatechange', updatePc);
+                                    var origClose = pc.close.bind(pc);
+                                    pc.close = function() {
+                                        activePeers.delete(pc);
+                                        syncCall();
+                                        return origClose();
+                                    };
+                                } catch (e) {}
+                                return pc;
+                            };
+                            window.RTCPeerConnection.prototype = OrigRtc.prototype;
+                        }
+                    } catch (e) {}
+                }
+
                 if (window.LiteWebNotify && !window.__litewebNotifyPatched) {
                     window.__litewebNotifyPatched = true;
                     var LiteNotification = function(title, options) {
@@ -808,7 +1085,7 @@ class WebAppActivity : AppCompatActivity() {
                 }
             })();
         """.trimIndent()
-        webView.evaluateJavascript(notifyJs, null)
+        webView.evaluateJavascript(shimJs, null)
     }
 
     private fun injectCustomCode() {
@@ -817,6 +1094,32 @@ class WebAppActivity : AppCompatActivity() {
         injectCustomCss()
         if (app.customJs.isNotBlank()) {
             webView.evaluateJavascript(app.customJs, null)
+        }
+    }
+
+    private inner class WebScrollBridge {
+        @JavascriptInterface
+        fun setAtTop(atTop: Boolean) {
+            pageAtScrollTop = atTop
+        }
+    }
+
+    private inner class WebCallBridge {
+        @JavascriptInterface
+        fun setCallActive(active: Boolean, hasMic: Boolean) {
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                val changed = (webMediaOrCallActive != active) || (hasMic && !micPermissionGrantedInSession)
+                webMediaOrCallActive = active
+                if (hasMic) micPermissionGrantedInSession = true
+                if (changed) {
+                    syncKeepAliveState(promptNotifications = false)
+                    updateRendererPriority()
+                    if (::webView.isInitialized && app.javaScriptEnabled) {
+                        webView.evaluateJavascript("window.__litewebKeepVisible = ${shouldStayAwake()};", null)
+                    }
+                }
+            }
         }
     }
 
@@ -901,9 +1204,17 @@ class WebAppActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun navigateOutWithoutClosing() {
+        if (isTaskRoot) {
+            moveTaskToBack(true)
+        } else {
+            finish()
+        }
+    }
+
     private fun setupNavigationControls() {
         binding.btnBack.setOnClickListener {
-            if (webView.canGoBack()) webView.goBack() else finish()
+            if (webView.canGoBack()) webView.goBack() else navigateOutWithoutClosing()
         }
         binding.btnForward.setOnClickListener {
             if (webView.canGoForward()) webView.goForward()
@@ -994,7 +1305,8 @@ class WebAppActivity : AppCompatActivity() {
                     4 -> {
                         app = app.copy(keepAwakeInBackground = !app.keepAwakeInBackground)
                         repository.save(app)
-                        syncKeepAliveState()
+                        syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
+                        updateRendererPriority()
                         injectBackgroundAndNotificationShims()
                         val msg = if (app.keepAwakeInBackground) {
                             "Keep Awake enabled (staying active in background)"
@@ -1017,9 +1329,13 @@ class WebAppActivity : AppCompatActivity() {
                         setupTaskIdentity()
                         configureWebViewSettings()
                         applyUiVisibility()
-                        syncKeepAliveState()
+                        syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
+                        updateRendererPriority()
                         if (cssChanged) {
                             resolvedCustomCss = ""
+                            preparedCssKey = ""
+                            preparedCssJs = ""
+                            injectedCssKeyForPage = ""
                             prepareCustomCss(forceRefresh = true)
                         }
                         webView.reload()
@@ -1032,7 +1348,11 @@ class WebAppActivity : AppCompatActivity() {
                     10 -> {
                         startActivity(
                             Intent(this, MainActivity::class.java).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                                addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                )
                             }
                         )
                     }
@@ -1053,7 +1373,7 @@ class WebAppActivity : AppCompatActivity() {
                     webView.goBack()
                     return
                 }
-                finish()
+                navigateOutWithoutClosing()
             }
         })
     }

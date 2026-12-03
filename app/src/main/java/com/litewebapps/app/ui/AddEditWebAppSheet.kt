@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -47,6 +49,11 @@ object AddEditWebAppSheet {
         var renderedSvgPreview: Bitmap? = existing?.let {
             FaviconManager.getCachedCustomSvgIcon(context, it.id)
         }
+        val cachedFaviconPreview: Bitmap? = existing?.let {
+            FaviconManager.getCachedIcon(context, it.id)
+        }
+        val previewHandler = Handler(Looper.getMainLooper())
+        var previewRunnable: Runnable? = null
 
         if (existing != null) {
             binding.tvSheetTitle.setText(R.string.edit_app)
@@ -91,8 +98,7 @@ object AddEditWebAppSheet {
 
             when (selectedIconMode) {
                 IconMode.FAVICON -> {
-                    val cached = existing?.let { FaviconManager.getCachedIcon(context, it.id) }
-                    binding.ivIconPreview.setImageBitmap(cached ?: monogram)
+                    binding.ivIconPreview.setImageBitmap(cachedFaviconPreview ?: monogram)
                 }
                 IconMode.MONOGRAM -> binding.ivIconPreview.setImageBitmap(monogram)
                 IconMode.CUSTOM_SVG -> {
@@ -127,9 +133,16 @@ object AddEditWebAppSheet {
 
         val previewTextWatcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) =
-                updateIconPreview()
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                previewRunnable?.let { previewHandler.removeCallbacks(it) }
+                val r = Runnable { updateIconPreview() }
+                previewRunnable = r
+                previewHandler.postDelayed(r, 100L)
+            }
             override fun afterTextChanged(s: Editable?) = Unit
+        }
+        dialog.setOnDismissListener {
+            previewRunnable?.let { previewHandler.removeCallbacks(it) }
         }
         binding.etName.addTextChangedListener(previewTextWatcher)
         binding.etIconLetter.addTextChangedListener(previewTextWatcher)

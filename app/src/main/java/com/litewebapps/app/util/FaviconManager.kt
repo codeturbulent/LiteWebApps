@@ -23,6 +23,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
@@ -31,24 +32,32 @@ import java.util.concurrent.Executors
 object FaviconManager {
     private const val BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private const val NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000L
 
     private val LINK_TAG_REGEX = Regex("<link\\b[^>]*>", RegexOption.IGNORE_CASE)
     private val ATTR_REL_REGEX = Regex("\\brel\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
     private val ATTR_HREF_REGEX = Regex("\\bhref\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
     private val ATTR_SIZES_REGEX = Regex("\\bsizes\\s*=\\s*[\"'](\\d+)x\\d+[\"']", RegexOption.IGNORE_CASE)
 
-    private val memoryCache = object : LruCache<String, Bitmap>(4 * 1024 * 1024) {
+    private val memoryCache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
-    private val executor = Executors.newFixedThreadPool(2)
+    private val executor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val failedFetches = ConcurrentHashMap<String, Long>()
+    private val inFlightLock = Any()
+    private val inFlightCallbacks = HashMap<String, MutableList<(Bitmap?) -> Unit>>()
+    private val inFlightSvgCallbacks = HashMap<String, MutableList<(Bitmap?) -> Unit>>()
 
     private fun iconFile(context: Context, key: String): File {
-        val dir = File(context.filesDir, "favicons")
+        val dir = File(context.applicationContext.filesDir, "favicons")
         if (!dir.exists()) dir.mkdirs()
         return File(dir, "$key.png")
     }
+
+    private fun iconFileReadOnly(context: Context, key: String): File =
+        File(File(context.applicationContext.filesDir, "favicons"), "$key.png")
 
     fun getCachedIcon(context: Context, appId: String): Bitmap? =
         getCachedByKey(context, appId)
@@ -58,23 +67,28 @@ object FaviconManager {
 
     private fun getCachedByKey(context: Context, key: String): Bitmap? {
         memoryCache.get(key)?.let { return it }
-        val file = iconFile(context, key)
+        val file = iconFileReadOnly(context, key)
         if (!file.exists()) return null
         return BitmapFactory.decodeFile(file.absolutePath)?.also {
             memoryCache.put(key, it)
         }
     }
 
+    fun isDisplayIconInMemory(app: WebAppItem): Boolean = when (app.iconMode) {
+        IconMode.MONOGRAM -> true
+        IconMode.CUSTOM_SVG -> memoryCache.get("svg_${app.id}") != null
+        IconMode.FAVICON -> memoryCache.get(app.id) != null
+    }
+
     /**
-     * Returns the best immediately available icon for the app respecting its chosen IconMode.
+     * Returns the best immediately available icon from memory cache without blocking on disk I/O.
      */
     fun getDisplayIconOrFallback(context: Context, app: WebAppItem): Bitmap {
         val label = app.customIconText.ifBlank { app.name }
-        val monogram by lazy { createMonogramIcon(label, app.accentColor) }
         return when (app.iconMode) {
-            IconMode.MONOGRAM -> monogram
-            IconMode.CUSTOM_SVG -> getCachedCustomSvgIcon(context, app.id) ?: monogram
-            IconMode.FAVICON -> getCachedIcon(context, app.id) ?: monogram
+            IconMode.MONOGRAM -> createMonogramIcon(label, app.accentColor)
+            IconMode.CUSTOM_SVG -> memoryCache.get("svg_${app.id}") ?: createMonogramIcon(label, app.accentColor)
+            IconMode.FAVICON -> memoryCache.get(app.id) ?: createMonogramIcon(label, app.accentColor)
         }
     }
 
@@ -82,22 +96,31 @@ object FaviconManager {
      * Loads or renders the configured icon asynchronously for catalog/launcher display.
      */
     fun loadDisplayIconAsync(context: Context, app: WebAppItem, onResult: (Bitmap?) -> Unit) {
+        val appContext = context.applicationContext
         when (app.iconMode) {
             IconMode.MONOGRAM -> {
                 val label = app.customIconText.ifBlank { app.name }
                 onResult(createMonogramIcon(label, app.accentColor))
             }
             IconMode.CUSTOM_SVG -> {
-                val cached = getCachedCustomSvgIcon(context, app.id)
-                if (cached != null) {
-                    onResult(cached)
+                memoryCache.get("svg_${app.id}")?.let {
+                    onResult(it)
                     return
                 }
-                val activity = context as? Activity
-                if (activity != null && app.customSvg.isNotBlank()) {
-                    renderSvgToCacheAsync(activity, app.id, app.customSvg, onResult)
-                } else {
-                    onResult(null)
+                executor.execute {
+                    val diskCached = getCachedByKey(appContext, "svg_${app.id}")
+                    if (diskCached != null) {
+                        mainHandler.post { onResult(diskCached) }
+                        return@execute
+                    }
+                    val activity = context as? Activity
+                    if (activity != null && app.customSvg.isNotBlank()) {
+                        mainHandler.post {
+                            renderSvgToCacheAsync(activity, app.id, app.customSvg, onResult)
+                        }
+                    } else {
+                        mainHandler.post { onResult(null) }
+                    }
                 }
             }
             IconMode.FAVICON -> loadIconAsync(context, app, onResult)
@@ -105,27 +128,80 @@ object FaviconManager {
     }
 
     fun loadIconAsync(context: Context, app: WebAppItem, onResult: (Bitmap?) -> Unit) {
-        getCachedIcon(context, app.id)?.let {
+        memoryCache.get(app.id)?.let {
             onResult(it)
             return
         }
-        fetchAndCacheAsync(context, app, onResult)
+        val appContext = context.applicationContext
+        val shouldStart = synchronized(inFlightLock) {
+            val list = inFlightCallbacks[app.id]
+            if (list != null) {
+                list.add(onResult)
+                false
+            } else {
+                inFlightCallbacks[app.id] = mutableListOf(onResult)
+                true
+            }
+        }
+        if (!shouldStart) return
+
+        executor.execute {
+            var result: Bitmap? = getCachedByKey(appContext, app.id)
+            if (result == null) {
+                val failedAt = failedFetches[app.id]
+                val recentlyFailed = failedAt != null &&
+                    (System.currentTimeMillis() - failedAt) < NEGATIVE_CACHE_TTL_MS
+                if (!recentlyFailed) {
+                    result = fetchSiteIcon(app.normalizedUrl())
+                    if (result != null) {
+                        failedFetches.remove(app.id)
+                        saveBitmap(iconFile(appContext, app.id), result)
+                        memoryCache.put(app.id, result)
+                    } else {
+                        failedFetches[app.id] = System.currentTimeMillis()
+                    }
+                }
+            }
+            dispatchCallbacks(inFlightCallbacks, app.id, result)
+        }
     }
 
     fun refreshIconAsync(context: Context, app: WebAppItem, onResult: (Bitmap?) -> Unit) {
         deleteIcon(context, app.id)
-        fetchAndCacheAsync(context, app, onResult)
-    }
-
-    private fun fetchAndCacheAsync(context: Context, app: WebAppItem, onResult: (Bitmap?) -> Unit) {
+        failedFetches.remove(app.id)
         val appContext = context.applicationContext
+        val shouldStart = synchronized(inFlightLock) {
+            val list = inFlightCallbacks[app.id]
+            if (list != null) {
+                list.add(onResult)
+                false
+            } else {
+                inFlightCallbacks[app.id] = mutableListOf(onResult)
+                true
+            }
+        }
+        if (!shouldStart) return
+
         executor.execute {
             val fetched = fetchSiteIcon(app.normalizedUrl())
             if (fetched != null) {
                 saveBitmap(iconFile(appContext, app.id), fetched)
                 memoryCache.put(app.id, fetched)
+            } else {
+                failedFetches[app.id] = System.currentTimeMillis()
             }
-            mainHandler.post { onResult(fetched) }
+            dispatchCallbacks(inFlightCallbacks, app.id, fetched)
+        }
+    }
+
+    private fun dispatchCallbacks(
+        map: HashMap<String, MutableList<(Bitmap?) -> Unit>>,
+        key: String,
+        bmp: Bitmap?
+    ) {
+        val callbacks = synchronized(inFlightLock) { map.remove(key) } ?: return
+        mainHandler.post {
+            for (cb in callbacks) cb(bmp)
         }
     }
 
@@ -143,6 +219,19 @@ object FaviconManager {
             onResult(null)
             return
         }
+        val svgKey = "svg_$appId"
+        val shouldStart = synchronized(inFlightLock) {
+            val list = inFlightSvgCallbacks[svgKey]
+            if (list != null) {
+                list.add(onResult)
+                false
+            } else {
+                inFlightSvgCallbacks[svgKey] = mutableListOf(onResult)
+                true
+            }
+        }
+        if (!shouldStart) return
+
         val sizePx = 192
         val b64 = Base64.encodeToString(svgContent.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         val html = """
@@ -161,7 +250,7 @@ object FaviconManager {
 
         mainHandler.post {
             if (activity.isFinishing || activity.isDestroyed) {
-                onResult(null)
+                dispatchCallbacks(inFlightSvgCallbacks, svgKey, null)
                 return@post
             }
             val webView = WebView(activity).apply {
@@ -195,12 +284,11 @@ object FaviconManager {
                 webView.destroy()
 
                 if (bmp != null) {
-                    val key = "svg_$appId"
                     val appContext = activity.applicationContext
-                    memoryCache.put(key, bmp)
-                    executor.execute { saveBitmap(iconFile(appContext, key), bmp) }
+                    memoryCache.put(svgKey, bmp)
+                    executor.execute { saveBitmap(iconFile(appContext, svgKey), bmp) }
                 }
-                onResult(bmp)
+                dispatchCallbacks(inFlightSvgCallbacks, svgKey, bmp)
             }
 
             webView.webViewClient = object : WebViewClient() {
@@ -219,41 +307,64 @@ object FaviconManager {
     }
 
     /**
-     * Stores an icon received directly from WebView if no cached icon exists or if this one is higher-res.
+     * Stores an icon received directly from WebView asynchronously if no cached icon exists
+     * or if this one is higher-res, invoking [onUpdated] on the main thread when replaced.
      */
-    fun saveIconIfBetter(context: Context, appId: String, icon: Bitmap): Boolean {
-        if (icon.isRecycled || icon.width < 16 || icon.height < 16) return false
-        val existing = getCachedIcon(context, appId)
-        if (existing != null && existing.width >= icon.width && existing.height >= icon.height) {
-            return false
+    fun saveIconIfBetterAsync(
+        context: Context,
+        appId: String,
+        icon: Bitmap,
+        onUpdated: () -> Unit = {}
+    ) {
+        if (icon.isRecycled || icon.width < 16 || icon.height < 16) return
+        val memExisting = memoryCache.get(appId)
+        if (memExisting != null && memExisting.width >= icon.width && memExisting.height >= icon.height) {
+            return
         }
-        val scaled = scaleDownIfNeeded(icon.copy(Bitmap.Config.ARGB_8888, false), 192)
+        val copy = try {
+            icon.copy(Bitmap.Config.ARGB_8888, false)
+        } catch (_: Exception) {
+            return
+        }
         val appContext = context.applicationContext
-        memoryCache.put(appId, scaled)
-        executor.execute { saveBitmap(iconFile(appContext, appId), scaled) }
-        return true
+        executor.execute {
+            val existing = getCachedByKey(appContext, appId)
+            if (existing != null && existing.width >= copy.width && existing.height >= copy.height) {
+                if (copy != existing) copy.recycle()
+                return@execute
+            }
+            val scaled = scaleDownIfNeeded(copy, 192)
+            failedFetches.remove(appId)
+            memoryCache.put(appId, scaled)
+            saveBitmap(iconFile(appContext, appId), scaled)
+            mainHandler.post { onUpdated() }
+        }
     }
 
     fun deleteIcon(context: Context, appId: String) {
+        failedFetches.remove(appId)
         memoryCache.remove(appId)
-        iconFile(context, appId).delete()
+        iconFileReadOnly(context, appId).delete()
         memoryCache.remove("svg_$appId")
-        iconFile(context, "svg_$appId").delete()
+        iconFileReadOnly(context, "svg_$appId").delete()
     }
 
     fun createMonogramIcon(nameOrLetters: String, accentColor: Int, sizePx: Int = 192): Bitmap {
-        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColor }
-        val radius = sizePx * 0.24f
-        canvas.drawRoundRect(RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat()), radius, radius, bgPaint)
-
         val cleaned = nameOrLetters.trim()
         val label = when {
             cleaned.isEmpty() -> "W"
             cleaned.length <= 2 -> cleaned.uppercase()
             else -> cleaned.first().uppercaseChar().toString()
         }
+        val cacheKey = "mono_${label}_${accentColor}_$sizePx"
+        memoryCache.get(cacheKey)?.let { return it }
+
+        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColor }
+        val radius = sizePx * 0.24f
+        canvas.drawRoundRect(RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat()), radius, radius, bgPaint)
+
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             textSize = if (label.length == 2) sizePx * 0.36f else sizePx * 0.46f
@@ -262,6 +373,7 @@ object FaviconManager {
         }
         val yPos = (canvas.height / 2f) - ((textPaint.descent() + textPaint.ascent()) / 2f)
         canvas.drawText(label, canvas.width / 2f, yPos, textPaint)
+        memoryCache.put(cacheKey, bitmap)
         return bitmap
     }
 
@@ -403,8 +515,8 @@ object FaviconManager {
             var conn: HttpURLConnection? = null
             try {
                 conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 3500
+                    readTimeout = 3500
                     instanceFollowRedirects = false
                     setRequestProperty("User-Agent", BROWSER_UA)
                     setRequestProperty("Accept", acceptHeader)

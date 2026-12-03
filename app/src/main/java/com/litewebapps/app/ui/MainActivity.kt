@@ -2,6 +2,8 @@ package com.litewebapps.app.ui
 
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
@@ -45,6 +47,10 @@ class MainActivity : AppCompatActivity() {
     private var allApps: List<WebAppItem> = emptyList()
     private var selectedFilter: String = FILTER_ALL
     private var searchQuery: String = ""
+    private var lastCatalogVersion: Long = -1L
+    private var lastCategories: Set<String> = emptySet()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var searchRunnable: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,12 +65,30 @@ class MainActivity : AppCompatActivity() {
         setupRecycler()
         setupListeners()
         refreshCatalog()
+        warmUpWebViewWhenIdle()
     }
 
     override fun onResume() {
         super.onResume()
-        refreshCatalog()
-        adapter.notifyDataSetChanged()
+        if (lastCatalogVersion != repository.version()) {
+            refreshCatalog()
+        }
+    }
+
+    override fun onDestroy() {
+        searchRunnable?.let { mainHandler.removeCallbacks(it) }
+        super.onDestroy()
+    }
+
+    private fun warmUpWebViewWhenIdle() {
+        if (webViewWarmedUp) return
+        Looper.myQueue().addIdleHandler {
+            if (!webViewWarmedUp) {
+                webViewWarmedUp = true
+                runCatching { android.webkit.WebSettings.getDefaultUserAgent(applicationContext) }
+            }
+            false
+        }
     }
 
     private fun applyInsets() {
@@ -150,7 +174,6 @@ class MainActivity : AppCompatActivity() {
             AddEditWebAppSheet.show(this, onPickSvg = svgPicker::pickSvg, onPickCss = svgPicker::pickCss) { newItem ->
                 repository.save(newItem)
                 refreshCatalog()
-                adapter.notifyDataSetChanged()
             }
         }
         binding.fabAddApp.setOnClickListener(openAddSheet)
@@ -164,8 +187,13 @@ class MainActivity : AppCompatActivity() {
         binding.etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                searchQuery = s?.toString()?.trim().orEmpty()
-                applyFilter()
+                val query = s?.toString()?.trim().orEmpty()
+                if (query == searchQuery) return
+                searchQuery = query
+                searchRunnable?.let { mainHandler.removeCallbacks(it) }
+                val runnable = Runnable { applyFilter() }
+                searchRunnable = runnable
+                mainHandler.postDelayed(runnable, 100L)
             }
             override fun afterTextChanged(s: Editable?) = Unit
         })
@@ -173,21 +201,25 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshCatalog() {
         allApps = repository.getAll()
+        lastCatalogVersion = repository.version()
         rebuildCategoryChips()
         applyFilter()
     }
 
     private fun rebuildCategoryChips() {
-        val chipGroup = binding.chipGroupCategories
-        chipGroup.setOnCheckedStateChangeListener(null)
-        chipGroup.removeAllViews()
-
         val categories = linkedSetOf(FILTER_ALL, FILTER_FAVORITES)
         allApps.map { it.category.trim() }.filter { it.isNotEmpty() }.forEach { categories.add(it) }
 
         if (!categories.contains(selectedFilter)) {
             selectedFilter = FILTER_ALL
         }
+
+        if (categories == lastCategories) return
+        lastCategories = categories.toSet()
+
+        val chipGroup = binding.chipGroupCategories
+        chipGroup.setOnCheckedStateChangeListener(null)
+        chipGroup.removeAllViews()
 
         categories.forEach { cat ->
             val chip = Chip(this).apply {
@@ -308,7 +340,7 @@ class MainActivity : AppCompatActivity() {
                         FaviconManager.deleteIcon(this, updated.id)
                     }
                     refreshCatalog()
-                    adapter.notifyDataSetChanged()
+                    adapter.refreshItemById(updated.id)
                 }
                 MENU_FAVORITE -> {
                     repository.save(item.copy(isFavorite = !item.isFavorite))
@@ -317,7 +349,7 @@ class MainActivity : AppCompatActivity() {
                 MENU_PIN -> ShortcutHelper.pinShortcut(this, item)
                 MENU_REFRESH_ICON -> {
                     FaviconManager.refreshIconAsync(this, item) { bmp ->
-                        adapter.notifyDataSetChanged()
+                        adapter.refreshItemById(item.id)
                         val msg = if (bmp != null) "Favicon updated" else "Could not fetch favicon"
                         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     }
@@ -396,6 +428,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val FILTER_ALL = "__all__"
         private const val FILTER_FAVORITES = "__favorites__"
+        @Volatile
+        private var webViewWarmedUp = false
 
         private const val MENU_OPEN = 1
         private const val MENU_EDIT = 2

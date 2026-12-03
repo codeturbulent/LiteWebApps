@@ -1,5 +1,7 @@
 package com.litewebapps.app.ui
 
+import android.os.Handler
+import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -13,6 +15,7 @@ import com.litewebapps.app.R
 import com.litewebapps.app.data.WebAppItem
 import com.litewebapps.app.util.FaviconManager
 import java.util.Collections
+import java.util.concurrent.Executors
 
 /**
  * RecyclerView adapter displaying saved web apps in grid or list style with drag-to-reorder support.
@@ -24,24 +27,41 @@ class WebAppAdapter(
 ) : RecyclerView.Adapter<WebAppAdapter.ViewHolder>() {
 
     private val items = mutableListOf<WebAppItem>()
+    private var submitGeneration = 0L
     var dragEnabled: Boolean = false
 
     fun submitList(newList: List<WebAppItem>) {
-        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
-            override fun getOldListSize(): Int = items.size
-            override fun getNewListSize(): Int = newList.size
-            override fun areItemsTheSame(oldPos: Int, newPos: Int): Boolean =
-                items[oldPos].id == newList[newPos].id
-            override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean =
-                items[oldPos] == newList[newPos]
-        })
-        items.clear()
-        items.addAll(newList)
-        diff.dispatchUpdatesTo(this)
+        val gen = ++submitGeneration
+        val oldSnapshot = items.toList()
+        val newSnapshot = newList.toList()
+        if (oldSnapshot.isEmpty() && newSnapshot.isEmpty()) return
+
+        diffExecutor.execute {
+            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize(): Int = oldSnapshot.size
+                override fun getNewListSize(): Int = newSnapshot.size
+                override fun areItemsTheSame(oldPos: Int, newPos: Int): Boolean =
+                    oldSnapshot[oldPos].id == newSnapshot[newPos].id
+                override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean =
+                    oldSnapshot[oldPos] == newSnapshot[newPos]
+            })
+            mainHandler.post {
+                if (gen != submitGeneration) return@post
+                items.clear()
+                items.addAll(newSnapshot)
+                diff.dispatchUpdatesTo(this)
+            }
+        }
+    }
+
+    fun refreshItemById(id: String) {
+        val idx = items.indexOfFirst { it.id == id }
+        if (idx >= 0) notifyItemChanged(idx)
     }
 
     fun moveItem(fromPos: Int, toPos: Int) {
         if (fromPos !in items.indices || toPos !in items.indices || fromPos == toPos) return
+        submitGeneration++
         if (fromPos < toPos) {
             for (i in fromPos until toPos) Collections.swap(items, i, i + 1)
         } else {
@@ -82,8 +102,27 @@ class WebAppAdapter(
         private val tvHost: TextView = itemView.findViewById(R.id.tvHost)
         private val tvCategory: TextView = itemView.findViewById(R.id.tvCategory)
         private val btnMore: MaterialButton = itemView.findViewById(R.id.btnMore)
+        private var boundItem: WebAppItem? = null
+
+        init {
+            itemView.setOnClickListener {
+                boundItem?.let(onOpen)
+            }
+            itemView.setOnLongClickListener {
+                if (dragEnabled) {
+                    false
+                } else {
+                    boundItem?.let { onMenu(it, btnMore) }
+                    true
+                }
+            }
+            btnMore.setOnClickListener {
+                boundItem?.let { onMenu(it, btnMore) }
+            }
+        }
 
         fun bind(item: WebAppItem) {
+            boundItem = item
             tvName.text = item.name
             tvHost.text = item.hostName()
             tvCategory.text = item.category
@@ -93,27 +132,20 @@ class WebAppAdapter(
 
             ivIcon.tag = item.id
             ivIcon.setImageBitmap(FaviconManager.getDisplayIconOrFallback(itemView.context, item))
-            FaviconManager.loadDisplayIconAsync(itemView.context, item) { bmp ->
-                if (bmp != null && ivIcon.tag == item.id) {
-                    ivIcon.setImageBitmap(bmp)
+            if (!FaviconManager.isDisplayIconInMemory(item)) {
+                FaviconManager.loadDisplayIconAsync(itemView.context, item) { bmp ->
+                    if (bmp != null && ivIcon.tag == item.id) {
+                        ivIcon.setImageBitmap(bmp)
+                    }
                 }
             }
-
-            itemView.setOnClickListener { onOpen(item) }
-            itemView.setOnLongClickListener {
-                if (dragEnabled) {
-                    false
-                } else {
-                    onMenu(item, btnMore)
-                    true
-                }
-            }
-            btnMore.setOnClickListener { onMenu(item, it) }
         }
     }
 
     companion object {
         private const val VIEW_GRID = 0
         private const val VIEW_LIST = 1
+        private val diffExecutor = Executors.newSingleThreadExecutor()
+        private val mainHandler = Handler(Looper.getMainLooper())
     }
 }

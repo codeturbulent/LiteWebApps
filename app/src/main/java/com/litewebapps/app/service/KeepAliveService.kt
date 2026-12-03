@@ -1,5 +1,6 @@
 package com.litewebapps.app.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -15,15 +17,22 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.litewebapps.app.R
+import com.litewebapps.app.data.AppPreferences
 import com.litewebapps.app.ui.MainActivity
 import com.litewebapps.app.util.ShortcutHelper
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Foreground service holding a partial wake lock and ongoing notification so backgrounded
- * web apps stay connected and awake when switching apps or locking the screen.
+ * Foreground service holding a partial wake lock and media/microphone foreground types
+ * so backgrounded web apps and voice/WebRTC calls stay connected and awake.
  */
 class KeepAliveService : Service() {
+
+    private data class ActiveSession(
+        val name: String,
+        val hasMic: Boolean,
+        val hasMedia: Boolean
+    )
 
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -35,8 +44,10 @@ class KeepAliveService : Service() {
             ACTION_START -> {
                 val appId = intent.getStringExtra(EXTRA_APP_ID)
                 val appName = intent.getStringExtra(EXTRA_APP_NAME) ?: "Web App"
+                val hasMic = intent.getBooleanExtra(EXTRA_HAS_MIC, false)
+                val hasMedia = intent.getBooleanExtra(EXTRA_HAS_MEDIA, false)
                 if (!appId.isNullOrBlank()) {
-                    activeApps[appId] = appName
+                    activeApps[appId] = ActiveSession(appName, hasMic, hasMedia)
                 }
                 acquireWakeLockIfNeeded()
                 promoteForeground()
@@ -64,12 +75,43 @@ class KeepAliveService : Service() {
     }
 
     private fun promoteForeground() {
-        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-        } else {
-            0
+        val notification = buildNotification()
+        val fgsType = computeForegroundServiceType()
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        } catch (_: SecurityException) {
+            val fallbackType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+            runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fallbackType)
+            }
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgsType)
+    }
+
+    private fun computeForegroundServiceType(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+        val sessions = activeApps.values
+        val anyMedia = sessions.any { it.hasMedia }
+        val anyMic = sessions.any { it.hasMic }
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        var type = 0
+        if (anyMedia) {
+            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && anyMic && hasMicPerm) {
+            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        }
+        return type
     }
 
     private fun stopAllAndShutdown() {
@@ -99,20 +141,29 @@ class KeepAliveService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        val names = activeApps.values.toList()
+        val sessions = activeApps.values.toList()
+        val anyCallOrMedia = sessions.any { it.hasMic || it.hasMedia }
         val contentText = when {
-            names.isEmpty() -> "Keeping web app active in background"
-            names.size == 1 -> "${names.first()} is running in background"
-            else -> "${names.size} web apps active: ${names.joinToString(", ")}"
+            sessions.isEmpty() -> "Keeping web app active in background"
+            sessions.size == 1 && sessions.first().hasMic ->
+                "${sessions.first().name} voice call active in background"
+            sessions.size == 1 -> "${sessions.first().name} is running in background"
+            anyCallOrMedia ->
+                "${sessions.size} apps active (call/media): ${sessions.joinToString(", ") { it.name }}"
+            else -> "${sessions.size} web apps active: ${sessions.joinToString(", ") { it.name }}"
         }
 
         val openIntent = if (activeApps.size == 1) {
             val onlyId = activeApps.keys.first()
+            val separate = AppPreferences(this).separateWindows
             Intent(this, com.litewebapps.app.ui.WebAppActivity::class.java).apply {
                 action = Intent.ACTION_VIEW
                 data = android.net.Uri.parse("${ShortcutHelper.SCHEME}://${ShortcutHelper.HOST_APP}/$onlyId")
                 putExtra(ShortcutHelper.EXTRA_APP_ID, onlyId)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                if (separate) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
+                }
             }
         } else {
             Intent(this, MainActivity::class.java).apply {
@@ -154,7 +205,7 @@ class KeepAliveService : Service() {
                 "Background Keep-Alive",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps selected enclosed web apps awake when switching apps"
+                description = "Keeps selected enclosed web apps and voice calls active in background"
                 setShowBadge(false)
             }
             nm.createNotificationChannel(channel)
@@ -171,16 +222,34 @@ class KeepAliveService : Service() {
         private const val ACTION_STOP_ALL = "com.litewebapps.app.action.KEEP_ALIVE_STOP_ALL"
         private const val EXTRA_APP_ID = "extra_app_id"
         private const val EXTRA_APP_NAME = "extra_app_name"
+        private const val EXTRA_HAS_MIC = "extra_has_mic"
+        private const val EXTRA_HAS_MEDIA = "extra_has_media"
 
-        private val activeApps = ConcurrentHashMap<String, String>()
+        private val activeApps = ConcurrentHashMap<String, ActiveSession>()
 
-        fun start(context: Context, appId: String, appName: String) {
+        fun start(
+            context: Context,
+            appId: String,
+            appName: String,
+            hasMic: Boolean = false,
+            hasMedia: Boolean = false
+        ) {
+            val existing = activeApps[appId]
+            if (existing != null &&
+                existing.name == appName &&
+                existing.hasMic == hasMic &&
+                existing.hasMedia == hasMedia
+            ) {
+                return
+            }
             val intent = Intent(context, KeepAliveService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_APP_ID, appId)
                 putExtra(EXTRA_APP_NAME, appName)
+                putExtra(EXTRA_HAS_MIC, hasMic)
+                putExtra(EXTRA_HAS_MEDIA, hasMedia)
             }
-            ContextCompat.startForegroundService(context, intent)
+            runCatching { ContextCompat.startForegroundService(context, intent) }
         }
 
         fun stop(context: Context, appId: String) {
@@ -189,7 +258,7 @@ class KeepAliveService : Service() {
                 action = ACTION_STOP_APP
                 putExtra(EXTRA_APP_ID, appId)
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
 
         fun isActive(appId: String): Boolean = activeApps.containsKey(appId)

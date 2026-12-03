@@ -60,18 +60,20 @@ object AdBlockFilter {
     )
 
     fun shouldBlock(uri: Uri, customBlockedHosts: Set<String>): Boolean {
-        val host = uri.host?.lowercase() ?: return false
-        var current: String? = host
-        while (!current.isNullOrEmpty()) {
-            if (defaultBlockedDomains.contains(current) || customBlockedHosts.contains(current)) {
+        val rawHost = uri.host ?: return false
+        val host = rawHost.lowercase(java.util.Locale.ROOT)
+        var start = 0
+        val hasCustom = customBlockedHosts.isNotEmpty()
+        while (start < host.length) {
+            val candidate = if (start == 0) host else host.substring(start)
+            if (defaultBlockedDomains.contains(candidate) ||
+                (hasCustom && customBlockedHosts.contains(candidate))
+            ) {
                 return true
             }
-            val dot = current.indexOf('.')
-            current = if (dot >= 0 && dot + 1 < current.length) {
-                current.substring(dot + 1)
-            } else {
-                null
-            }
+            val dot = host.indexOf('.', start)
+            if (dot < 0 || dot + 1 >= host.length) break
+            start = dot + 1
         }
         return false
     }
