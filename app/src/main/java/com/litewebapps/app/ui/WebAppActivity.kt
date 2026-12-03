@@ -101,11 +101,15 @@ class WebAppActivity : AppCompatActivity() {
     @Volatile
     private var resolvedCustomCss: String = ""
     @Volatile
+    private var resolvedCustomCssSource: String = ""
+    @Volatile
     private var preparedCssKey: String = ""
     @Volatile
     private var preparedCssJs: String = ""
     private var injectedCssKeyForPage: String = ""
     private var pageCommitted: Boolean = false
+    private var shimsInjectedForPage: Boolean = false
+    private var scrollBridgeAttached: Boolean = false
     @Volatile
     private var adBlockGlobalEnabled: Boolean = true
     @Volatile
@@ -399,6 +403,7 @@ class WebAppActivity : AppCompatActivity() {
     }
 
     private fun setupWebView() {
+        scrollBridgeAttached = false
         webView = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -411,16 +416,23 @@ class WebAppActivity : AppCompatActivity() {
         boundProfile = WebIsolationHelper.bindProfile(webView, app)
         defaultUserAgent = webView.settings.userAgentString
         webView.addJavascriptInterface(WebNotificationBridge(), "LiteWebNotify")
-        webView.addJavascriptInterface(WebScrollBridge(), "LiteWebScroll")
         webView.addJavascriptInterface(WebCallBridge(), "LiteWebCall")
+        ensureScrollBridge()
 
         configureWebViewSettings()
         configureWebClients()
         updateRendererPriority()
     }
 
+    private fun ensureScrollBridge() {
+        if (!app.pullToRefresh || scrollBridgeAttached || !::webView.isInitialized) return
+        webView.addJavascriptInterface(WebScrollBridge(), "LiteWebScroll")
+        scrollBridgeAttached = true
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebViewSettings() {
+        ensureScrollBridge()
         val cookieManager = boundProfile?.cookieManager ?: CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, app.allowThirdPartyCookies)
@@ -465,7 +477,11 @@ class WebAppActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                val uri = request?.url ?: return null
+                val req = request ?: return null
+                if (req.isForMainFrame) {
+                    return super.shouldInterceptRequest(view, req)
+                }
+                val uri = req.url
                 if (app.customCss.isNotBlank() && CssThemeResolver.isVirtualAssetRequest(uri)) {
                     return CssThemeResolver.serveVirtualAsset(this@WebAppActivity, uri)
                 }
@@ -474,7 +490,7 @@ class WebAppActivity : AppCompatActivity() {
                 ) {
                     return AdBlockFilter.emptyResponse()
                 }
-                return super.shouldInterceptRequest(view, request)
+                return super.shouldInterceptRequest(view, req)
             }
 
             override fun shouldOverrideUrlLoading(
@@ -489,6 +505,7 @@ class WebAppActivity : AppCompatActivity() {
                 pageCommitted = false
                 pageAtScrollTop = true
                 injectedCssKeyForPage = ""
+                shimsInjectedForPage = false
                 binding.progressBar.visibility = View.VISIBLE
                 updateNavButtons()
                 if (favicon != null) {
@@ -500,8 +517,14 @@ class WebAppActivity : AppCompatActivity() {
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 pageCommitted = true
-                injectBackgroundAndNotificationShims()
                 injectCustomCss()
+                // Let the first frame paint before installing non-critical shims.
+                view?.post {
+                    if (pageCommitted && !isDestroyed && !shimsInjectedForPage) {
+                        injectBackgroundAndNotificationShims()
+                        shimsInjectedForPage = true
+                    }
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -793,13 +816,17 @@ class WebAppActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                val uri = request?.url ?: return null
+                val req = request ?: return null
+                if (req.isForMainFrame) {
+                    return super.shouldInterceptRequest(view, req)
+                }
+                val uri = req.url
                 if (adBlockGlobalEnabled && app.adBlockEnabled &&
                     AdBlockFilter.shouldBlock(uri, customBlockedHosts)
                 ) {
                     return AdBlockFilter.emptyResponse()
                 }
-                return super.shouldInterceptRequest(view, request)
+                return super.shouldInterceptRequest(view, req)
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -836,15 +863,34 @@ class WebAppActivity : AppCompatActivity() {
         val raw = app.customCss.trim()
         if (raw.isEmpty()) {
             resolvedCustomCss = ""
+            resolvedCustomCssSource = ""
             preparedCssKey = ""
             preparedCssJs = ""
             return
         }
-        if (resolvedCustomCss.isEmpty()) {
+
+        val needsResolution = raw.contains("@import", ignoreCase = true) ||
+            raw.contains("@charset", ignoreCase = true) ||
+            raw.contains("url(", ignoreCase = true)
+        if (!needsResolution) {
+            resolvedCustomCss = raw
+            resolvedCustomCssSource = raw
             updatePreparedCssPayload(raw)
+            return
         }
+
+        if (resolvedCustomCssSource != raw) {
+            // Do not flash the previous app's theme while the new one resolves.
+            preparedCssKey = ""
+            preparedCssJs = ""
+            injectedCssKeyForPage = ""
+        } else if (resolvedCustomCss.isNotEmpty()) {
+            updatePreparedCssPayload(resolvedCustomCss)
+        }
+
         cssExecutor.execute {
             val resolved = CssThemeResolver.resolveCss(this@WebAppActivity, raw, forceRefresh)
+            resolvedCustomCssSource = raw
             updatePreparedCssPayload(resolved)
             runOnUiThread {
                 if (pageCommitted && ::webView.isInitialized && !isDestroyed) {
@@ -939,6 +985,7 @@ class WebAppActivity : AppCompatActivity() {
     private fun injectBackgroundAndNotificationShims() {
         if (!app.javaScriptEnabled || !::webView.isInitialized) return
         val keepVisible = shouldStayAwake()
+        val scrollTrackingEnabled = app.pullToRefresh
         val shimJs = """
             (function() {
                 window.__litewebKeepVisible = $keepVisible;
@@ -986,8 +1033,9 @@ class WebAppActivity : AppCompatActivity() {
                     } catch (e) {}
                 }
 
-                if (!window.__litewebScrollPatched && window.LiteWebScroll) {
+                if ($scrollTrackingEnabled && !window.__litewebScrollPatched && window.LiteWebScroll) {
                     window.__litewebScrollPatched = true;
+                    var lastAtTop = null;
                     window.addEventListener('touchstart', function(e) {
                         try {
                             var atTop = (window.scrollY || document.documentElement.scrollTop || 0) <= 1;
@@ -1001,6 +1049,8 @@ class WebAppActivity : AppCompatActivity() {
                                     el = el.parentElement;
                                 }
                             }
+                            if (lastAtTop === atTop) return;
+                            lastAtTop = atTop;
                             window.LiteWebScroll.setAtTop(!!atTop);
                         } catch (err) {}
                     }, { passive: true, capture: true });
@@ -1090,7 +1140,10 @@ class WebAppActivity : AppCompatActivity() {
 
     private fun injectCustomCode() {
         if (!app.javaScriptEnabled) return
-        injectBackgroundAndNotificationShims()
+        if (!shimsInjectedForPage) {
+            injectBackgroundAndNotificationShims()
+            shimsInjectedForPage = true
+        }
         injectCustomCss()
         if (app.customJs.isNotBlank()) {
             webView.evaluateJavascript(app.customJs, null)
@@ -1307,7 +1360,12 @@ class WebAppActivity : AppCompatActivity() {
                         repository.save(app)
                         syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
                         updateRendererPriority()
-                        injectBackgroundAndNotificationShims()
+                        if (::webView.isInitialized && app.javaScriptEnabled) {
+                            webView.evaluateJavascript(
+                                "window.__litewebKeepVisible = ${shouldStayAwake()};",
+                                null
+                            )
+                        }
                         val msg = if (app.keepAwakeInBackground) {
                             "Keep Awake enabled (staying active in background)"
                         } else {
@@ -1333,6 +1391,7 @@ class WebAppActivity : AppCompatActivity() {
                         updateRendererPriority()
                         if (cssChanged) {
                             resolvedCustomCss = ""
+                            resolvedCustomCssSource = ""
                             preparedCssKey = ""
                             preparedCssJs = ""
                             injectedCssKeyForPage = ""

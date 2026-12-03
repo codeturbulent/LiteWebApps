@@ -1,6 +1,7 @@
 package com.litewebapps.app.util
 
 import android.net.Uri
+import android.util.LruCache
 import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
 
@@ -8,6 +9,13 @@ import java.io.ByteArrayInputStream
  * Zero-dependency O(1) host-suffix ad & tracker blocker for WebView requests.
  */
 object AdBlockFilter {
+    private const val HOST_CACHE_SIZE = 4096
+
+    private val hostDecisionCache = LruCache<String, Boolean>(HOST_CACHE_SIZE)
+    private val cacheLock = Any()
+    @Volatile
+    private var cachedCustomHosts: Set<String> = emptySet()
+
     private val defaultBlockedDomains = hashSetOf(
         "doubleclick.net",
         "googlesyndication.com",
@@ -62,20 +70,42 @@ object AdBlockFilter {
     fun shouldBlock(uri: Uri, customBlockedHosts: Set<String>): Boolean {
         val rawHost = uri.host ?: return false
         val host = rawHost.lowercase(java.util.Locale.ROOT)
+        val customHosts = syncCustomHosts(customBlockedHosts)
+
+        hostDecisionCache.get(host)?.let { return it }
+
+        var blocked = false
         var start = 0
-        val hasCustom = customBlockedHosts.isNotEmpty()
+        val hasCustom = customHosts.isNotEmpty()
         while (start < host.length) {
             val candidate = if (start == 0) host else host.substring(start)
             if (defaultBlockedDomains.contains(candidate) ||
-                (hasCustom && customBlockedHosts.contains(candidate))
+                (hasCustom && customHosts.contains(candidate))
             ) {
-                return true
+                blocked = true
+                break
             }
             val dot = host.indexOf('.', start)
             if (dot < 0 || dot + 1 >= host.length) break
             start = dot + 1
         }
-        return false
+        hostDecisionCache.put(host, blocked)
+        return blocked
+    }
+
+    private fun syncCustomHosts(customBlockedHosts: Set<String>): Set<String> {
+        if (customBlockedHosts === cachedCustomHosts) return cachedCustomHosts
+        if (customBlockedHosts == cachedCustomHosts) {
+            cachedCustomHosts = customBlockedHosts
+            return cachedCustomHosts
+        }
+        synchronized(cacheLock) {
+            if (customBlockedHosts != cachedCustomHosts) {
+                cachedCustomHosts = customBlockedHosts.toSet()
+                hostDecisionCache.evictAll()
+            }
+        }
+        return cachedCustomHosts
     }
 
     fun emptyResponse(): WebResourceResponse =
