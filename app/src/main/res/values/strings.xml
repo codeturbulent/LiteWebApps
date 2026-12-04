@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">LiteWebApps</string>
+    <string name="app_name">WebRift</string>
     <string name="search_hint">Search web apps or URLs…</string>
     <string name="add_app">Add App</string>
     <string name="edit_app">Edit Web App</string>

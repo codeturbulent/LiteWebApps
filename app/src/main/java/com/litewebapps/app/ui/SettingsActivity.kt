@@ -140,7 +140,7 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         binding.btnExportBackup.setOnClickListener {
-            exportLauncher.launch("litewebapps-backup.json")
+            exportLauncher.launch("webrift-backup.json")
         }
 
         binding.btnImportBackup.setOnClickListener {

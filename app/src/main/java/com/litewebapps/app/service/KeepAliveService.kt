@@ -125,7 +125,7 @@ class KeepAliveService : Service() {
         val current = wakeLock
         if (current != null && current.isHeld) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LiteWebApps::KeepAlive").apply {
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WebRift::KeepAlive").apply {
             setReferenceCounted(false)
             acquire(12 * 60 * 60 * 1000L) // Safety 12h cap; released earlier on app close
         }
@@ -187,7 +187,7 @@ class KeepAliveService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_shield)
-            .setContentTitle("LiteWebApps Keep-Alive Active")
+            .setContentTitle("WebRift Keep-Alive Active")
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

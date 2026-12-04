@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "LiteWebApps"
+rootProject.name = "WebRift"
 include(":app")

@@ -1,25 +1,69 @@
-# LiteWebApps
+# WebRift
 
-A lightweight, customizable Material 3 Android app that lets you maintain a catalog of websites and launch each one in its own **enclosed, isolated web app environment**.
+### Every web app in its own dimension.
 
-## Key Features
+**WebRift** is a lightweight, customizable Material 3 Android launcher that turns websites into focused apps—with isolated storage, independent identities, and per-site controls.
 
-- **Material 3 UI + Dynamic Color (Material You)**: Adaptive light/dark/system themes, tonal surfaces, filter chips, search, and Grid or List catalog layouts.
-- **Enclosed Separate Environments**:
-  - Uses AndroidX WebKit `ProfileStore` + `WebViewCompat.setProfile` so each web app gets its own isolated Chromium storage sandbox (cookies, `localStorage`, IndexedDB, cache, ServiceWorkers).
-  - Run multiple independent accounts (e.g., Work + Personal) side-by-side without data mixing, and clear an individual app's data without affecting others.
-  - Opens each app as its own separate task in Android Recents (`documentLaunchMode="intoExisting"`) and supports Home Screen shortcut pinning.
-- **Full Website Access (Per-App Controls)**:
-  - Camera, Microphone, and Geolocation runtime permissions
-  - File uploads (`onShowFileChooser`) and authenticated `DownloadManager` downloads
-  - Popup / `target="_blank"` dialog windows sharing the app's enclosed profile (supports OAuth flows)
-  - Fullscreen HTML5 video, HTTP Auth prompt, and explicit SSL warning prompt
-- **Customizable & Lightweight**:
-  - Per-app Desktop Mode, Custom User-Agent, Text Zoom (`50%–200%`), Force Dark Web Content, Immersive Fullscreen, Bottom Nav Bar toggle, Pull-to-Refresh, External Link behavior, Custom CSS & JS injection.
-  - Built-in lightweight O(1) host-suffix Ad & Tracker blocker + user-editable custom blocklist.
-  - JSON Catalog Export / Import backup.
-  - Zero bloated dependencies (pure Android Views + Material 3 + AndroidX WebKit, R8 minification & resource shrinking enabled).
+[![Android CI](https://github.com/codeturbulent/WebRift/actions/workflows/build-apk.yml/badge.svg)](https://github.com/codeturbulent/WebRift/actions/workflows/build-apk.yml)
+[![Latest release](https://img.shields.io/github/v/release/codeturbulent/WebRift?display_name=tag)](https://github.com/codeturbulent/WebRift/releases)
+[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)](https://developer.android.com)
 
-## GitHub Actions APK Build
+[Download the latest APK](https://github.com/codeturbulent/WebRift/releases/latest)
 
-Every push to `main` (or manual workflow run) compiles both `app-release.apk` and `app-debug.apk` and uploads them as GitHub Actions workflow artifacts. Pushing a tag like `v1.0.0` automatically creates a GitHub Release with the compiled APKs attached.
+## Why WebRift?
+
+Most web-app wrappers share one browser profile. WebRift uses AndroidX WebKit profiles so each app can have its own cookies, local storage, IndexedDB, cache, and service workers. Run work and personal accounts side by side, lock sensitive apps with biometrics, and keep one app's data from leaking into another's.
+
+## Features
+
+- **Isolated web apps:** AndroidX `ProfileStore` and `WebViewCompat.setProfile` provide per-app Chromium storage environments.
+- **Biometric access control:** Require device authentication before opening selected apps.
+- **Per-app behavior:** Desktop mode, custom user agents, text zoom, forced dark mode, immersive fullscreen, pull-to-refresh, external-link rules, and custom CSS/JS.
+- **Complete web capabilities:** Camera, microphone, geolocation, uploads, downloads, popup/OAuth flows, HTTP authentication, and fullscreen video.
+- **Focused and lightweight:** Material 3 dynamic color, Grid/List layouts, search, filter chips, home-screen shortcuts, and separate Recents tasks.
+- **Tracker blocking:** Cached host-suffix blocking with an editable custom blocklist.
+- **Portable catalog:** JSON export and import for backup or migration.
+- **Efficient release builds:** R8 minification and resource shrinking.
+
+## Install
+
+1. Download the latest APK from [GitHub Releases](https://github.com/codeturbulent/WebRift/releases/latest).
+2. Allow installation from your browser or file manager if Android asks.
+3. Open the APK and install it.
+
+Debug and release artifacts are also produced by the Android CI workflow.
+
+## Build from source
+
+Requirements: JDK 17 and a recent Android SDK.
+
+```bash
+git clone https://github.com/codeturbulent/WebRift.git
+cd WebRift
+./gradlew assembleDebug
+```
+
+The debug APK is written to `app/build/outputs/apk/debug/`.
+
+## Architecture
+
+- **Language:** Kotlin
+- **UI:** Android Views, ViewBinding, Material 3
+- **Web layer:** AndroidX WebKit with per-app profiles
+- **Security:** BiometricPrompt and isolated Chromium storage
+- **Build:** Gradle version catalogs, R8, GitHub Actions
+- **Compatibility:** Android 8.0/API 26 and above
+
+The application ID remains `com.litewebapps.app` to preserve update compatibility for existing installations.
+
+## Release signing
+
+For production distribution, configure your own upload/signing key and keep it private. Do not rely on generated or debug signing material for a long-lived release identity. See `.github/workflows/build-apk.yml` for the CI signing inputs.
+
+## Privacy
+
+WebRift does not require an account or an application-owned backend. Web content is loaded from the sites you add, subject to those sites' own policies. Tracker blocking and storage isolation reduce cross-site exposure but do not make untrusted websites safe by default.
+
+## License
+
+No license file has been declared yet. Add a license before redistributing or accepting external contributions.
